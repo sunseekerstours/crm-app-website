@@ -597,123 +597,200 @@ export class JetpackCrmService {
    * HANDLE INBOUND WORDPRESS FORM WEBHOOK SUBMISSION
    * Invoked in real time when any form on WordPress (Elementor, CF7, WPForms, Jetpack) is submitted.
    */
+  private flattenWebhookPayload(payload: Record<string, any>): Record<string, string> {
+    const flat: Record<string, string> = {};
+    const visit = (obj: any) => {
+      if (!obj || typeof obj !== 'object') return;
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === null || v === undefined) continue;
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          const key = k.trim().toLowerCase();
+          const strVal = String(v).trim();
+          if (strVal && !flat[key]) flat[key] = strVal;
+        } else if (typeof v === 'object' && !Array.isArray(v)) {
+          // Elementor Pro field objects often look like { id, title, value }
+          const rec = v as Record<string, any>;
+          if ('value' in rec && (typeof rec.value === 'string' || typeof rec.value === 'number')) {
+            const valStr = String(rec.value).trim();
+            if (valStr) {
+              flat[k.trim().toLowerCase()] = valStr;
+              if (typeof rec.title === 'string' && rec.title.trim()) {
+                flat[rec.title.trim().toLowerCase()] = valStr;
+              }
+            }
+          } else {
+            visit(v);
+          }
+        }
+      }
+    };
+    visit(payload);
+    return flat;
+  }
+
+  private pickField(flat: Record<string, string>, exactKeys: string[], fuzzyTokens: string[] = []): string {
+    for (const k of exactKeys) {
+      const val = flat[k.toLowerCase()];
+      if (val) return val;
+    }
+    for (const [k, val] of Object.entries(flat)) {
+      if (!val) continue;
+      if (fuzzyTokens.some((tok) => k.includes(tok))) {
+        return val;
+      }
+    }
+    return '';
+  }
+
   async handleWordPressWebhook(payload: Record<string, any>): Promise<any> {
     this.logger.log(
       `[WordPress Webhook] Received form submission: ${JSON.stringify(payload).slice(0, 300)}`,
     );
 
-    // Flexible extraction from various WordPress form plugins
-    const email = (
-      payload.email ||
-      payload['your-email'] ||
-      payload.user_email ||
-      payload['Email'] ||
-      payload.contact_email ||
-      payload.fields?.email ||
-      payload.data?.email ||
-      ''
+    const flat = this.flattenWebhookPayload(payload);
+
+    // Flexible extraction across WP Travel Engine, Elementor Pro, ElementsKit, CF7, WPForms, Gravity Forms
+    const email = this.pickField(
+      flat,
+      ['email', 'your-email', 'user_email', 'contact_email', 'enquiry_email', 'billing_email', 'e-mail'],
+      ['email', 'e-mail'],
     )
       .trim()
       .toLowerCase();
 
-    if (!email) {
-      return { success: false, message: 'No valid email address found in form submission' };
+    const phone = this.pickField(
+      flat,
+      [
+        'phone',
+        'mobtel',
+        'your-tel',
+        'tel',
+        'telephone',
+        'whatsapp',
+        'mobile',
+        'enquiry_contact',
+        'contact_number',
+        'phone_number',
+        'billing_phone',
+      ],
+      ['phone', 'whatsapp', 'mobile', 'tel', 'contact_no'],
+    ).trim();
+
+    if (!email && !phone) {
+      return {
+        success: false,
+        message: 'No valid email address or phone number found in form submission',
+      };
     }
 
-    const fullName = (
-      payload.fullName ||
-      payload.name ||
-      payload['your-name'] ||
-      payload['Name'] ||
-      payload.full_name ||
-      payload.fields?.name ||
-      payload.data?.name ||
-      ''
+    const fullName = this.pickField(
+      flat,
+      ['fullname', 'full_name', 'name', 'your-name', 'enquiry_name', 'customer_name'],
+      ['full_name', 'fullname', 'your-name', 'enquiry_name'],
     ).trim();
 
-    let fname = (
-      payload.fname ||
-      payload.firstName ||
-      payload.first_name ||
-      payload['first-name'] ||
-      payload['First Name'] ||
-      payload['first_name'] ||
-      payload.fields?.first_name ||
-      payload.fields?.fname ||
-      ''
+    let fname = this.pickField(
+      flat,
+      ['fname', 'firstname', 'first_name', 'first-name', 'first name', 'billing_first_name'],
+      ['first_name', 'firstname', 'first-name'],
     ).trim();
-    let lname = (
-      payload.lname ||
-      payload.lastName ||
-      payload.last_name ||
-      payload['last-name'] ||
-      payload['Last Name'] ||
-      payload['last_name'] ||
-      payload.fields?.last_name ||
-      payload.fields?.lname ||
-      ''
+
+    let lname = this.pickField(
+      flat,
+      ['lname', 'lastname', 'last_name', 'last-name', 'last name', 'billing_last_name'],
+      ['last_name', 'lastname', 'last-name'],
     ).trim();
 
     if (!fname && fullName) {
-      const parts = fullName.split(' ');
+      const parts = fullName.split(/\s+/);
       fname = parts[0] || 'Web';
       lname = parts.slice(1).join(' ') || 'Customer';
-    } else if (!fullName && (fname || lname)) {
-      // populate fullName if first/last were provided
     }
 
     if (!fname) fname = 'Website';
     if (!lname) lname = 'Visitor';
 
-    const phone = (
-      payload.phone ||
-      payload.mobtel ||
-      payload['your-tel'] ||
-      payload.tel ||
-      payload['Phone'] ||
-      payload.telephone ||
-      payload.fields?.phone ||
-      ''
+    const tour = this.pickField(
+      flat,
+      [
+        'tour',
+        'interestedtour',
+        'package_name',
+        'trip_title',
+        'trip_name',
+        'package',
+        'servicetype',
+        'destination',
+        'enquiry_country',
+        'subject',
+        'your-subject',
+      ],
+      ['package_name', 'trip_title', 'tour', 'destination'],
     ).trim();
 
-    const tour = (
-      payload.tour ||
-      payload.interestedTour ||
-      payload.serviceType ||
-      payload.destination ||
-      payload.subject ||
-      payload['your-subject'] ||
-      payload.package ||
-      ''
+    const departure = this.pickField(
+      flat,
+      ['departure', 'startdate', 'trip_date', 'travel_date', 'travel-date', 'date', 'check_in'],
+      ['travel_date', 'trip_date', 'departure', 'start_date'],
     ).trim();
 
-    const departure = (
-      payload.departure ||
-      payload.startDate ||
-      payload.date ||
-      payload['travel-date'] ||
-      ''
-    ).trim();
+    const adults = flat['enquiry_adults'] || flat['adults'] || '';
+    const children = flat['enquiry_children'] || flat['children'] || '';
+    const combinedPax =
+      adults || children
+        ? [adults ? `${adults} Adults` : '', children ? `${children} Children` : '']
+            .filter(Boolean)
+            .join(', ')
+        : '';
 
     const guests = (
-      payload.guests ||
-      payload.passengers ||
-      payload.pax ||
-      payload['number-of-guests'] ||
-      ''
+      this.pickField(
+        flat,
+        ['guests', 'passengers', 'pax', 'number-of-guests', 'travelers', 'group_size'],
+        ['guests', 'passengers', 'travelers'],
+      ) || combinedPax
     ).trim();
 
-    const message = (
-      payload.message ||
-      payload.comments ||
-      payload.notes ||
-      payload['your-message'] ||
-      payload.details ||
-      ''
+    const message = this.pickField(
+      flat,
+      ['message', 'enquiry_message', 'comments', 'notes', 'your-message', 'details', 'additional_notes'],
+      ['message', 'comments', 'enquiry_message'],
     ).trim();
+
+    const pageUrl = (payload.page_url || flat['page_url'] || '').trim();
+
+    // Concurrent-run 2-minute deduplication guard (prevents double leads if two hooks fire or Jetpack runs alongside Bridge)
+    const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000);
+    const dedupOr: any[] = [];
+    if (email) dedupOr.push({ email });
+    if (phone) dedupOr.push({ phone });
+    if (dedupOr.length > 0 && !payload._is_test) {
+      const recentLead = await this.prisma.lead.findFirst({
+        where: {
+          source: LeadSource.WEBSITE,
+          createdAt: { gte: twoMinutesAgo },
+          OR: dedupOr,
+        },
+      });
+      if (recentLead) {
+        this.logger.log(
+          `[WordPress Webhook] Deduplicated concurrent submission for ${email || phone} -> existing lead ${recentLead.id}`,
+        );
+        return {
+          success: true,
+          deduplicated: true,
+          message: 'Duplicate submission within 2 minutes skipped cleanly',
+          leadId: recentLead.id,
+          customerId: recentLead.customerId,
+        };
+      }
+    }
 
     // 1. Run Duplicate Detection
-    const dup = await this.salesAutomation.detectDuplicate({ email, phone });
+    const dup = await this.salesAutomation.detectDuplicate({
+      email: email || undefined,
+      phone: phone || undefined,
+    });
 
     const rawPayloadTags =
       payload.tags || payload.tag || payload['data-tags'] || payload.data_tags || [];
@@ -723,14 +800,13 @@ export class JetpackCrmService {
         ? rawPayloadTags.split(/[,|;]/)
         : [];
 
-    const formName = (
-      payload.form_name ||
-      payload.form_title ||
-      payload.formName ||
-      payload['form-title'] ||
-      payload.form ||
-      ''
+    const formName = this.pickField(
+      flat,
+      ['form_name', 'form_title', 'formname', 'form-title', 'form', 'hook_source'],
+      [],
     ).trim();
+
+    const isDirectBridge = payload._source_bridge === 'sunseekers-wp-bridge';
 
     const cleanPayloadTags = payloadTagsList
       .map((t: any) =>
@@ -745,7 +821,7 @@ export class JetpackCrmService {
       new Set([
         'WORDPRESS_FORM',
         'WEBSITE_REQUEST',
-        'JETPACK_CRM',
+        isDirectBridge ? 'WP_DIRECT_BRIDGE' : 'JETPACK_CRM',
         ...(formName ? [formName] : []),
         ...(tour ? [tour] : []),
         ...(dup.isDuplicate ? ['EXISTING_CUSTOMER'] : []),
@@ -760,7 +836,7 @@ export class JetpackCrmService {
         data: {
           firstName: fname,
           lastName: lname,
-          email,
+          email: email || undefined,
           phone: phone || undefined,
           leadSource: LeadSource.WEBSITE,
           status: CustomerStatus.ACTIVE,
@@ -771,13 +847,15 @@ export class JetpackCrmService {
     } else {
       const existingCustomer = await this.prisma.customer.findUnique({
         where: { id: customerId },
-        select: { tags: true },
+        select: { tags: true, phone: true, email: true },
       });
       if (existingCustomer) {
         await this.prisma.customer.update({
           where: { id: customerId },
           data: {
             tags: Array.from(new Set([...(existingCustomer.tags || []), ...inboundTags])),
+            phone: existingCustomer.phone || phone || undefined,
+            email: existingCustomer.email || email || undefined,
           },
         });
       }
@@ -785,13 +863,14 @@ export class JetpackCrmService {
 
     // 3. Create Lead in Pipeline
     const leadNoteContent = [
-      `🌐 Real-Time Inbound WordPress Form Submission:`,
-      fullName ? `• Name: ${fullName}` : null,
+      `🌐 Real-Time WordPress Website Submission${formName ? ` (${formName})` : ''}:`,
+      fullName || fname ? `• Name: ${fullName || `${fname} ${lname}`.trim()}` : null,
       email ? `• Email: ${email}` : null,
       phone ? `• Phone: ${phone}` : null,
       tour ? `• Requested Tour / Service: ${tour}` : null,
       departure ? `• Travel Date: ${departure}` : null,
       guests ? `• Guests / Passengers: ${guests}` : null,
+      pageUrl ? `• Source Page: ${pageUrl}` : null,
       message ? `• Message: ${message}` : null,
       dup.isDuplicate
         ? `⚠️ Match found with existing customer profile (${dup.existingCustomerName})`
@@ -804,15 +883,16 @@ export class JetpackCrmService {
       data: {
         firstName: fname,
         lastName: lname,
-        email,
+        email: email || undefined,
         phone: phone || undefined,
+        whatsapp: phone || undefined,
         source: LeadSource.WEBSITE,
         stage: LeadStage.NEW,
         destination: tour || undefined,
         interestedTour: tour || undefined,
         customerId,
         assignedUserId: dup.assignedStaffId,
-        campaign: formName || 'WordPress Inbound Webhook',
+        campaign: formName || 'WordPress Direct Bridge',
         tags: inboundTags,
         notes: {
           create: {
@@ -827,30 +907,33 @@ export class JetpackCrmService {
       this.logger.warn(`Sales automation error for WordPress form webhook: ${err?.message}`);
     });
 
-    // 5. Send Telegram alert with custom header
+    // 5. Send Telegram alert with production CRM link
     await this.telegram
       .sendAlert(
-        `📥 <b>NEW WORDPRESS FORM SUBMISSION</b>\n` +
+        `📥 <b>NEW WORDPRESS WEBSITE LEAD</b>\n` +
           `━━━━━━━━━━━━━━━━━━━━━━\n` +
           `👤 <b>Name:</b> ${fname} ${lname}\n` +
-          `📧 <b>Email:</b> ${email}\n` +
+          `📧 <b>Email:</b> ${email || 'Not provided'}\n` +
           `📞 <b>Phone:</b> ${phone || 'Not provided'}\n` +
           `🎒 <b>Tour/Interest:</b> ${tour || 'General Inquiry'}\n` +
+          (formName ? `📋 <b>Form:</b> ${formName}\n` : '') +
           (message ? `💬 <b>Message:</b> <i>"${message.slice(0, 150)}"</i>\n` : '') +
-          `👉 <a href="http://localhost:3001/leads">View in Staff CRM</a>`,
+          `👉 <a href="https://sunseekers-crm-69-62-106-189.sslip.io/leads">View in Staff CRM</a>`,
       )
       .catch(() => {});
 
-    // 6. Asynchronously push contact back to Jetpack CRM if not already from there
-    void this.syncContact({
-      email,
-      fname,
-      lname,
-      status: 'New Lead',
-      mobtel: phone,
-      tags: ['WORDPRESS_FORM_WEBHOOK', 'SUNSEEKER_APP'],
-      notes: leadNoteContent,
-    }).catch(() => {});
+    // 6. Optional Jetpack CRM mirror only if Jetpack API is enabled and email exists
+    if (this.isEnabled() && email && !payload._skip_jetpack_echo) {
+      void this.syncContact({
+        email,
+        fname,
+        lname,
+        status: 'New Lead',
+        mobtel: phone,
+        tags: ['WORDPRESS_FORM_WEBHOOK', 'SUNSEEKER_APP'],
+        notes: leadNoteContent,
+      }).catch(() => {});
+    }
 
     return {
       success: true,

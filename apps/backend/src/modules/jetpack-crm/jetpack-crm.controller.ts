@@ -17,16 +17,18 @@ export class JetpackCrmController {
   }
 
   /**
-   * Public webhook endpoint for WordPress forms (CF7, Elementor, WPForms, Jetpack Forms).
-   * Requires the shared secret in the x-jetpack-webhook-secret header.
+   * Public webhook endpoint for WordPress forms (WP Travel Engine, Elementor, CF7, WPForms, Gravity Forms).
+   * Accepts the shared secret in x-sunseekers-webhook-secret or x-jetpack-webhook-secret.
    */
   @Public()
   @Post('webhook')
   async handleWebhook(
     @Body() body: Record<string, any>,
-    @Headers('x-jetpack-webhook-secret') secret?: string,
+    @Headers('x-sunseekers-webhook-secret') sunseekersSecret?: string,
+    @Headers('x-jetpack-webhook-secret') jetpackSecret?: string,
   ) {
-    if (!this.jetpackService.verifyWebhookSecret(secret)) {
+    const provided = sunseekersSecret || jetpackSecret;
+    if (!this.jetpackService.verifyWebhookSecret(provided)) {
       throw new ForbiddenException('Invalid or missing webhook secret');
     }
     return this.jetpackService.handleWordPressWebhook(body);

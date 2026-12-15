@@ -66,7 +66,7 @@ services:
       JWT_ACCESS_TTL: 900
       JWT_REFRESH_TTL: 604800
       BCRYPT_SALT_ROUNDS: 10
-      CORS_ORIGINS: https://sunseekers-crm-69-62-106-189.sslip.io,https://sunseekers-admin-69-62-106-189.sslip.io,https://sunseekers-site-69-62-106-189.sslip.io,https://sunseekers-offer-69-62-106-189.sslip.io,http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3003
+      CORS_ORIGINS: https://sunseekerstours.com,https://www.sunseekerstours.com,https://sunseekers-crm-69-62-106-189.sslip.io,https://sunseekers-admin-69-62-106-189.sslip.io,https://sunseekers-site-69-62-106-189.sslip.io,https://sunseekers-offer-69-62-106-189.sslip.io,http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3003
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@sunseeker.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       AUTOMATION_ENABLED: "true"
