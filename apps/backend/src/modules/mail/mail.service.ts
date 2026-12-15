@@ -778,6 +778,50 @@ export class MailService implements OnModuleInit {
       this.deliveryMode !== 'SMTP';
 
     if (canRelay) {
+      // Try sending to all configured recipients in one single batch first
+      try {
+        const batchRes = await fetch(this.wpRelayUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-sunseekers-webhook-secret': relaySecret,
+          },
+          body: JSON.stringify({
+            to: deliverable.join(', '),
+            from,
+            subject: options.subject,
+            html: options.html,
+            text: options.text || this.stripHtml(options.html || ''),
+            ...(replyTo ? { replyTo } : {}),
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+
+        const batchPayload: any = await batchRes.json().catch(() => ({}));
+        if (batchRes.ok && batchPayload?.success) {
+          this.logger.log(`Email delivered via WordPress wp_mail() relay to ${deliverable.join(', ')}`);
+          return {
+            success: true,
+            simulated: false,
+            transport: 'wp_mail',
+            messageId: 'wp-mail-' + Date.now(),
+          };
+        }
+        if (deliverable.length === 1) {
+          const errMsg = batchPayload?.detail || batchPayload?.message || `HTTP ${batchRes.status}`;
+          throw new Error(`WordPress Mail Relay failed: ${errMsg}`);
+        }
+      } catch (batchErr: any) {
+        if (deliverable.length === 1) {
+          this.logger.warn(`WordPress Mail Relay error for ${deliverable[0]}: ${batchErr?.message}`);
+          throw batchErr;
+        }
+        this.logger.warn(
+          `[WordPress Mail Relay] Batch send failed (${batchErr?.message}); retrying individually for ${deliverable.length} recipients.`,
+        );
+      }
+
+      // Fallback: send individually if batch failed on multi-recipient host restrictions
       let deliveredCount = 0;
       let lastError: Error | null = null;
 
@@ -803,9 +847,7 @@ export class MailService implements OnModuleInit {
           const payload: any = await res.json().catch(() => ({}));
           if (!res.ok || !payload?.success) {
             const errMsg = payload?.detail || payload?.message || `HTTP ${res.status}`;
-            this.logger.warn(
-              `[WordPress Mail Relay] Could not send to ${recipient} (${errMsg}).`,
-            );
+            this.logger.warn(`[WordPress Mail Relay] Could not send to ${recipient} (${errMsg}).`);
             lastError = new Error(`WordPress Mail Relay failed: ${errMsg}`);
             continue;
           }
@@ -1019,58 +1061,25 @@ export class MailService implements OnModuleInit {
   }): string {
     const actionBtn =
       opts.actionBtn && !opts.actionBtn.url.includes('sslip.io') ? opts.actionBtn : undefined;
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${this.escapeHtml(opts.title)}</title>
-</head>
-<body style="margin: 0; padding: 0; background-color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color: #f1f5f9; padding: 40px 12px;">
-    <tr>
-      <td align="center">
-        <table role="presentation" width="100%" style="max-width: 580px; background-color: #ffffff; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);">
-          <tr>
-            <td style="background-color: #0b251e; padding: 28px 34px; text-align: left; border-bottom: 3px solid #f37023;">
-              <span style="font-size: 21px; font-weight: 800; letter-spacing: -0.5px; color: #ffffff; text-transform: uppercase;">SUNSEEKERS TOURS</span>
-              <span style="display: block; font-size: 11.5px; color: #fbbf24; font-weight: 600; letter-spacing: 1.3px; text-transform: uppercase; margin-top: 3px;">CRM Automated Notification Desk</span>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding: 32px 34px;">
-              <h2 style="margin: 0 0 16px 0; font-size: 20px; font-weight: 700; color: #0f172a; letter-spacing: -0.3px;">
-                ${this.escapeHtml(opts.title)}
-              </h2>
-              ${opts.contentHtml}
-              ${
-                actionBtn
-                  ? `
-              <div style="margin: 28px 0 10px; text-align: center;">
-                <a href="${this.escapeHtml(actionBtn.url)}" style="display: inline-block; background-color: #008744; color: #ffffff; font-weight: 700; font-size: 14.5px; padding: 12px 26px; border-radius: 8px; text-decoration: none;">
-                  ${this.escapeHtml(actionBtn.text)}
-                </a>
-              </div>`
-                  : `<p style="margin: 20px 0 0; font-size: 13px; color: #64748b;">Log in to your Sunseekers CRM dashboard to view and follow up on this record.</p>`
-              }
-            </td>
-          </tr>
-          <tr>
-            <td style="background-color: #f8fafc; padding: 20px 34px; text-align: center; border-top: 1px solid #e2e8f0;">
-              <p style="margin: 0 0 4px 0; font-size: 12px; color: #64748b;">
-                Sunseekers Tours Ltd. • Opp. Trust Towers, 9 Farrar Ave, Accra, Ghana
-              </p>
-              <p style="margin: 0; font-size: 11px; color: #94a3b8;">
-                Tel: +233 302 227 084 / +233 244 311 267 • sunseekerstours.com
-              </p>
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
+    // Clean lightweight card matching the verified Send Test HTML structure (avoids spam/quarantine triggers)
+    const cleanContent = opts.contentHtml.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '');
+    return `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 24px; color: #1e293b; max-width: 580px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; background: #ffffff;">
+        <div style="border-bottom: 2px solid #008744; padding-bottom: 12px; margin-bottom: 18px;">
+          <div style="font-size: 12px; font-weight: 700; color: #008744; text-transform: uppercase; letter-spacing: 0.8px;">Sunseekers Tours CRM</div>
+          <h2 style="margin: 4px 0 0; font-size: 19px; color: #0f172a;">${this.escapeHtml(opts.title)}</h2>
+        </div>
+        ${cleanContent}
+        ${
+          actionBtn
+            ? `<div style="margin: 22px 0 6px;"><a href="${this.escapeHtml(actionBtn.url)}" style="display: inline-block; background-color: #008744; color: #ffffff; font-weight: 700; font-size: 14px; padding: 10px 20px; border-radius: 8px; text-decoration: none;">${this.escapeHtml(actionBtn.text)}</a></div>`
+            : `<p style="margin: 18px 0 0; font-size: 13px; color: #64748b;">Log in to your Sunseekers CRM dashboard to view and follow up on this record.</p>`
+        }
+        <p style="margin: 20px 0 0; padding-top: 12px; border-top: 1px solid #e2e8f0; font-size: 11.5px; color: #94a3b8;">
+          Sunseekers Tours Ltd. &bull; Accra, Ghana &bull; +233 302 227 084
+        </p>
+      </div>
+    `.trim();
   }
 
   private escapeHtml(str: string): string {
