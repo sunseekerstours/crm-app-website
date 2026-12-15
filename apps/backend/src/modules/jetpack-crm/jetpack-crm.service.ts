@@ -599,23 +599,32 @@ export class JetpackCrmService {
    */
   private flattenWebhookPayload(payload: Record<string, any>): Record<string, string> {
     const flat: Record<string, string> = {};
+    const storeKey = (rawKey: string, val: string) => {
+      const key = rawKey.trim().toLowerCase();
+      if (!key || !val) return;
+      if (!flat[key]) flat[key] = val;
+      // Unwrap Elementor / WPForms / PHP bracket keys like form_fields[name] -> name
+      const bracketMatch = key.match(/^(?:form_fields|fields|field|data)\[([^\]]+)\]$/);
+      if (bracketMatch && bracketMatch[1]) {
+        const inner = bracketMatch[1].trim();
+        if (inner && !flat[inner]) flat[inner] = val;
+      }
+    };
     const visit = (obj: any) => {
       if (!obj || typeof obj !== 'object') return;
       for (const [k, v] of Object.entries(obj)) {
         if (v === null || v === undefined) continue;
         if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-          const key = k.trim().toLowerCase();
-          const strVal = String(v).trim();
-          if (strVal && !flat[key]) flat[key] = strVal;
+          storeKey(k, String(v).trim());
         } else if (typeof v === 'object' && !Array.isArray(v)) {
           // Elementor Pro field objects often look like { id, title, value }
           const rec = v as Record<string, any>;
           if ('value' in rec && (typeof rec.value === 'string' || typeof rec.value === 'number')) {
             const valStr = String(rec.value).trim();
             if (valStr) {
-              flat[k.trim().toLowerCase()] = valStr;
+              storeKey(k, valStr);
               if (typeof rec.title === 'string' && rec.title.trim()) {
-                flat[rec.title.trim().toLowerCase()] = valStr;
+                storeKey(rec.title, valStr);
               }
             }
           } else {
@@ -658,7 +667,7 @@ export class JetpackCrmService {
       .trim()
       .toLowerCase();
 
-    const phone = this.pickField(
+    let phone = this.pickField(
       flat,
       [
         'phone',
@@ -675,6 +684,20 @@ export class JetpackCrmService {
       ],
       ['phone', 'whatsapp', 'mobile', 'tel', 'contact_no'],
     ).trim();
+
+    // Elementor Pro custom fields use opaque IDs like field_15e7ff7 — scan values for phone numbers
+    if (!phone) {
+      const skipKeys = new Set(['post_id', 'form_id', 'queried_id', 'id', 'page_url']);
+      for (const [k, val] of Object.entries(flat)) {
+        if (skipKeys.has(k) || !val) continue;
+        if (/^\d{4}-\d{2}-\d{2}/.test(val)) continue;
+        const digits = val.replace(/\D/g, '');
+        if (/^(?:\+|00)?\d[\d\s\-().]{6,18}$/.test(val) && digits.length >= 7 && digits.length <= 15) {
+          phone = val.trim();
+          break;
+        }
+      }
+    }
 
     if (!email && !phone) {
       return {
@@ -710,7 +733,9 @@ export class JetpackCrmService {
     if (!fname) fname = 'Website';
     if (!lname) lname = 'Visitor';
 
-    const tour = this.pickField(
+    const refererTitle = (flat['referer_title'] || flat['page_title'] || '').trim();
+
+    let tour = this.pickField(
       flat,
       [
         'tour',
@@ -727,12 +752,23 @@ export class JetpackCrmService {
       ],
       ['package_name', 'trip_title', 'tour', 'destination'],
     ).trim();
+    if (!tour && refererTitle) {
+      tour = refererTitle;
+    }
 
-    const departure = this.pickField(
+    let departure = this.pickField(
       flat,
       ['departure', 'startdate', 'trip_date', 'travel_date', 'travel-date', 'date', 'check_in'],
       ['travel_date', 'trip_date', 'departure', 'start_date'],
     ).trim();
+    if (!departure) {
+      for (const val of Object.values(flat)) {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+          departure = val;
+          break;
+        }
+      }
+    }
 
     const adults = flat['enquiry_adults'] || flat['adults'] || '';
     const children = flat['enquiry_children'] || flat['children'] || '';
@@ -764,6 +800,17 @@ export class JetpackCrmService {
     const dedupOr: any[] = [];
     if (email) dedupOr.push({ email });
     if (phone) dedupOr.push({ phone });
+    const rawFormName = this.pickField(
+      flat,
+      ['form_name', 'form_title', 'formname', 'form-title', 'form', 'hook_source'],
+      [],
+    ).trim();
+    const formName =
+      refererTitle &&
+      (!rawFormName || /^(?:elementor:\s*)?(?:new form|form|wordpress form)$/i.test(rawFormName))
+        ? refererTitle
+        : rawFormName || refererTitle;
+
     if (dedupOr.length > 0 && !payload._is_test) {
       const recentLead = await this.prisma.lead.findFirst({
         where: {
@@ -773,6 +820,26 @@ export class JetpackCrmService {
         },
       });
       if (recentLead) {
+        // Enrich existing lead if the concurrent submission carries cleaner name/phone/tour
+        const updates: Record<string, any> = {};
+        if (recentLead.firstName === 'Website' && recentLead.lastName === 'Visitor' && fname !== 'Website') {
+          updates.firstName = fname;
+          updates.lastName = lname;
+        }
+        if (!recentLead.phone && phone) {
+          updates.phone = phone;
+          updates.whatsapp = phone;
+        }
+        if (!recentLead.interestedTour && tour) {
+          updates.interestedTour = tour;
+          updates.destination = tour;
+        }
+        if (formName && (!recentLead.campaign || /^(?:elementor:\s*)?(?:new form|wordpress direct bridge)$/i.test(recentLead.campaign))) {
+          updates.campaign = formName;
+        }
+        if (Object.keys(updates).length > 0) {
+          await this.prisma.lead.update({ where: { id: recentLead.id }, data: updates }).catch(() => {});
+        }
         this.logger.log(
           `[WordPress Webhook] Deduplicated concurrent submission for ${email || phone} -> existing lead ${recentLead.id}`,
         );
@@ -799,12 +866,6 @@ export class JetpackCrmService {
       : typeof rawPayloadTags === 'string'
         ? rawPayloadTags.split(/[,|;]/)
         : [];
-
-    const formName = this.pickField(
-      flat,
-      ['form_name', 'form_title', 'formname', 'form-title', 'form', 'hook_source'],
-      [],
-    ).trim();
 
     const isDirectBridge = payload._source_bridge === 'sunseekers-wp-bridge';
 
@@ -847,15 +908,20 @@ export class JetpackCrmService {
     } else {
       const existingCustomer = await this.prisma.customer.findUnique({
         where: { id: customerId },
-        select: { tags: true, phone: true, email: true },
+        select: { firstName: true, lastName: true, tags: true, phone: true, email: true },
       });
       if (existingCustomer) {
+        const upgradeName =
+          existingCustomer.firstName === 'Website' &&
+          existingCustomer.lastName === 'Visitor' &&
+          fname !== 'Website';
         await this.prisma.customer.update({
           where: { id: customerId },
           data: {
             tags: Array.from(new Set([...(existingCustomer.tags || []), ...inboundTags])),
             phone: existingCustomer.phone || phone || undefined,
             email: existingCustomer.email || email || undefined,
+            ...(upgradeName ? { firstName: fname, lastName: lname } : {}),
           },
         });
       }
