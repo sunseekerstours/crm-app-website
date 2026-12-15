@@ -12,6 +12,8 @@ export interface DispatchInput {
   message: string;
   entity?: { type: string; id: string };
   data?: Prisma.InputJsonValue;
+  /** Skip email dispatch when a consolidated alert email is already sent separately */
+  inAppOnly?: boolean;
 }
 
 export interface NotificationListParams {
@@ -83,7 +85,7 @@ export class NotificationsService {
 
     const channels: NotificationChannel[] = [];
     if (effective.inApp) channels.push(NotificationChannel.IN_APP);
-    if (effective.email) channels.push(NotificationChannel.EMAIL);
+    if (effective.email && !input.inAppOnly) channels.push(NotificationChannel.EMAIL);
     if (effective.push) channels.push(NotificationChannel.PUSH);
 
     const entity = input.entity
@@ -142,6 +144,7 @@ export class NotificationsService {
     excludeUserIds?: string[];
     entity?: { type: string; id: string };
     data?: Prisma.InputJsonValue;
+    inAppOnly?: boolean;
   }): Promise<number> {
     let userIds: string[] = [];
     if (input.roles && input.roles.length > 0) {
@@ -166,6 +169,7 @@ export class NotificationsService {
     }
 
     let sent = 0;
+    const inAppOnly = input.inAppOnly !== undefined ? input.inAppOnly : true;
     for (const uid of userIds) {
       try {
         await this.dispatch({
@@ -175,6 +179,7 @@ export class NotificationsService {
           message: input.message,
           entity: input.entity,
           data: input.data,
+          inAppOnly,
         });
         sent++;
       } catch (err: any) {

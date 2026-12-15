@@ -162,6 +162,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
             title,
             message,
             entity: { type: 'INVOICE', id: inv.id },
+            inAppOnly: true,
           });
           count++;
           newlyDispatched = true;
@@ -247,6 +248,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
             title,
             message,
             entity: { type: 'BOOKING', id: b.id },
+            inAppOnly: true,
           });
           count++;
         }
@@ -283,6 +285,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
           title,
           message,
           entity: { type: 'LEAD', id: l.id },
+          inAppOnly: true,
         });
         count++;
         staleItems.push(`${name} (${l.interestedTour || l.destination || 'General Inquiry'}) — ${staleLeadDays}+ days without contact`);

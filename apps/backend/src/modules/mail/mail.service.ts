@@ -217,7 +217,28 @@ export class MailService implements OnModuleInit {
     ).trim();
   }
 
-  public async probeWpRelay(): Promise<{ reachable: boolean; version?: string; error?: string }> {
+  private filterDeliverableEmails(raw: string | string[]): string[] {
+    const list = (Array.isArray(raw) ? raw : String(raw).split(/[,;\n]+/))
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e))
+      .filter(
+        (e) =>
+          !e.endsWith('.local') &&
+          !e.endsWith('.localhost') &&
+          !e.endsWith('.test') &&
+          !e.endsWith('.invalid') &&
+          !e.endsWith('.example'),
+      );
+    return Array.from(new Set(list));
+  }
+
+  public async probeWpRelay(): Promise<{
+    reachable: boolean;
+    version?: string;
+    adminEmail?: string;
+    recentError?: string | null;
+    error?: string;
+  }> {
     const secret = this.getRelaySecret();
     if (!this.wpRelayEnabled || !this.wpRelayUrl || !secret) {
       return { reachable: false, error: 'Relay disabled or webhook secret missing' };
@@ -230,6 +251,7 @@ export class MailService implements OnModuleInit {
           'x-sunseekers-webhook-secret': secret,
           Accept: 'application/json',
         },
+        cache: 'no-store',
         signal: AbortSignal.timeout(6000),
       });
       if (!res.ok) {
@@ -237,12 +259,17 @@ export class MailService implements OnModuleInit {
           reachable: false,
           error:
             res.status === 404
-              ? 'Update sunseekers-crm-bridge plugin on WordPress to v1.1.0 to enable mail relay'
+              ? 'Update sunseekers-crm-bridge plugin on WordPress to v1.2.0 to enable mail relay'
               : `HTTP ${res.status}`,
         };
       }
       const data: any = await res.json().catch(() => ({}));
-      return { reachable: Boolean(data?.ok), version: data?.version };
+      return {
+        reachable: Boolean(data?.ok),
+        version: data?.version,
+        adminEmail: data?.admin_email,
+        recentError: data?.recent_mail_error || null,
+      };
     } catch (err: any) {
       return { reachable: false, error: err?.message || 'Connection failed' };
     }
@@ -706,7 +733,19 @@ export class MailService implements OnModuleInit {
   ): Promise<{ success: boolean; messageId?: string; simulated?: boolean; transport?: string }> {
     const from = options.from || this.defaultFrom;
     const replyTo = options.replyTo || this.defaultReplyTo || undefined;
-    const to = Array.isArray(options.to) ? options.to.join(', ') : options.to;
+    const deliverable = this.filterDeliverableEmails(options.to);
+    if (deliverable.length === 0) {
+      this.logger.debug(
+        `[Mail Skipped] No deliverable external recipient in "${Array.isArray(options.to) ? options.to.join(', ') : options.to}"`,
+      );
+      return {
+        success: true,
+        simulated: true,
+        transport: 'skipped-local',
+        messageId: 'skipped-local-' + Date.now(),
+      };
+    }
+    const to = deliverable.join(', ');
 
     const useSmtp =
       this.isConfigured &&
@@ -749,19 +788,20 @@ export class MailService implements OnModuleInit {
           },
           body: JSON.stringify({
             to,
+            from,
             subject: options.subject,
             html: options.html,
             text: options.text || this.stripHtml(options.html || ''),
             replyTo,
           }),
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(15000),
         });
 
         const payload: any = await res.json().catch(() => ({}));
         if (!res.ok || !payload?.success) {
-          const errMsg = payload?.message || `HTTP ${res.status}`;
+          const errMsg = payload?.detail || payload?.message || `HTTP ${res.status}`;
           this.logger.warn(
-            `[WordPress Mail Relay] Could not send to ${to} (${errMsg}). Make sure sunseekers-crm-bridge v1.1.0 is active on sunseekerstours.com.`,
+            `[WordPress Mail Relay] Could not send to ${to} (${errMsg}). Make sure sunseekers-crm-bridge v1.2.0 is active on sunseekerstours.com.`,
           );
           throw new Error(`WordPress Mail Relay failed: ${errMsg}`);
         }

@@ -157,9 +157,12 @@ export class SalesAutomationService {
       });
 
       if (activeSalesReps.length > 0) {
+        // Prefer real staff emails (avoid assigning new leads to .local seed accounts unless no other staff exist)
+        const realStaff = activeSalesReps.filter((u) => u.email && !u.email.toLowerCase().endsWith('.local'));
+        const pool = realStaff.length > 0 ? realStaff : activeSalesReps;
         // Sort by fewest active leads (least busy agent)
-        activeSalesReps.sort((a, b) => a.assignedLeads.length - b.assignedLeads.length);
-        const chosen = activeSalesReps[0];
+        pool.sort((a, b) => a.assignedLeads.length - b.assignedLeads.length);
+        const chosen = pool[0];
         assignedUserId = chosen.id;
         assignedUserEmail = chosen.email;
         assignedUserName =
@@ -220,6 +223,7 @@ export class SalesAutomationService {
           title: 'New Lead Assigned to You',
           message: `${leadName} (${tourOrDest}) has been assigned to you.`,
           entity: { type: 'LEAD', id: lead.id },
+          inAppOnly: true,
         })
         .catch(() => {});
     }

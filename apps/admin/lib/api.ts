@@ -105,6 +105,7 @@ async function request<T>(method: string, path: string, body?: unknown, isRetry 
     method,
     headers,
     credentials: 'include',
+    cache: 'no-store',
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 

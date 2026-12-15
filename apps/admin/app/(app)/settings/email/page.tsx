@@ -13,7 +13,13 @@ interface MailStatus {
   wpRelayEnabled?: boolean;
   wpRelayUrl?: string;
   wpRelaySecretSet?: boolean;
-  wpRelayProbe?: { reachable: boolean; version?: string; error?: string } | null;
+  wpRelayProbe?: {
+    reachable: boolean;
+    version?: string;
+    adminEmail?: string;
+    recentError?: string | null;
+    error?: string;
+  } | null;
   host: string | null;
   port: number | null;
   secure?: boolean;
@@ -260,12 +266,18 @@ export default function EmailNotificationSettingsPage() {
 
   async function sendTest(e: React.FormEvent) {
     e.preventDefault();
-    if (!testEmail) return;
+    const target = testEmail.trim();
+    if (!target) return;
     setSendingTest(true);
     setTestNotice(null);
     try {
-      const res = await api.post<{ simulated: boolean; message: string }>('/mail/test', { to: testEmail });
-      setTestNotice({ type: res.simulated ? 'warning' : 'success', message: res.message });
+      const res = await api.post<{ success?: boolean; simulated: boolean; message: string }>('/mail/test', {
+        to: target,
+      });
+      setTestNotice({
+        type: res.success === false ? 'error' : res.simulated ? 'warning' : 'success',
+        message: res.message,
+      });
     } catch (err) {
       setTestNotice({ type: 'error', message: err instanceof Error ? err.message : 'Failed to send test email' });
     } finally {
@@ -273,43 +285,119 @@ export default function EmailNotificationSettingsPage() {
     }
   }
 
-  function addRecipient() {
-    const parts = newRecipient
-      .split(/[,;\s]+/)
-      .map((x) => x.trim().toLowerCase())
-      .filter((x) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
-    if (parts.length === 0) {
-      setSettingsNotice({ type: 'error', message: 'Enter a valid email address.' });
-      return;
-    }
-    setSettings((s) => ({ ...s, recipients: Array.from(new Set([...s.recipients, ...parts])) }));
-    setNewRecipient('');
-    setSettingsNotice(null);
-  }
-
-  async function saveSettings() {
+  async function persistSettings(
+    next: NotificationSettings,
+    successMessage = '✅ Notification settings saved.',
+    previous?: NotificationSettings,
+  ) {
     setSavingSettings(true);
-    setSettingsNotice(null);
     try {
-      const res = await api.post<NotificationSettings>('/mail/notification-settings', {
-        recipients: settings.recipients,
-        notifyAssignedAgent: settings.notifyAssignedAgent,
-        notifyOnNewLead: settings.notifyOnNewLead,
-        notifyOnPayment: settings.notifyOnPayment,
-        notifyOnAutomations: settings.notifyOnAutomations,
-        digestEnabled: settings.digestEnabled,
-        digestIntervalHours: Number(settings.digestIntervalHours) || 12,
+      const saved = await api.post<NotificationSettings>('/mail/notification-settings', {
+        recipients: next.recipients,
+        notifyAssignedAgent: next.notifyAssignedAgent,
+        notifyOnNewLead: next.notifyOnNewLead,
+        notifyOnPayment: next.notifyOnPayment,
+        notifyOnAutomations: next.notifyOnAutomations,
+        digestEnabled: next.digestEnabled,
+        digestIntervalHours: Number(next.digestIntervalHours) || 12,
       });
-      setSettings(res);
-      setSettingsNotice({
-        type: 'success',
-        message: '✅ Notification settings saved. Automations will email these recipients.',
-      });
+      setSettings(saved);
+      setSettingsNotice({ type: 'success', message: successMessage });
     } catch (err) {
-      setSettingsNotice({ type: 'error', message: err instanceof Error ? err.message : 'Failed to save settings' });
+      if (previous) setSettings(previous);
+      setSettingsNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to save notification settings',
+      });
     } finally {
       setSavingSettings(false);
     }
+  }
+
+  function parseEmails(raw: string): { valid: string[]; invalid: string[] } {
+    const tokens = raw
+      .split(/[,;\s\n]+/)
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    const valid: string[] = [];
+    const invalid: string[] = [];
+    for (const t of tokens) {
+      if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(t)) valid.push(t);
+      else invalid.push(t);
+    }
+    return { valid, invalid };
+  }
+
+  async function addRecipient() {
+    const { valid, invalid } = parseEmails(newRecipient);
+    if (valid.length === 0) {
+      setSettingsNotice({
+        type: 'error',
+        message: invalid.length
+          ? `Invalid email format: ${invalid.join(', ')}`
+          : 'Enter a valid email address.',
+      });
+      return;
+    }
+    const prev = settings;
+    const mergedRecipients = Array.from(new Set([...settings.recipients, ...valid]));
+    const next: NotificationSettings = { ...settings, recipients: mergedRecipients };
+    setSettings(next);
+    setNewRecipient('');
+    if (!testEmail.trim() && valid[0]) {
+      setTestEmail(valid[0]);
+    }
+    setSettingsNotice(null);
+    const extraNote = invalid.length ? ` (Skipped invalid: ${invalid.join(', ')})` : '';
+    await persistSettings(
+      next,
+      `✅ Added & saved ${valid.join(', ')}.${extraNote}`,
+      prev,
+    );
+  }
+
+  async function removeRecipient(email: string) {
+    const prev = settings;
+    const next: NotificationSettings = {
+      ...settings,
+      recipients: settings.recipients.filter((r) => r !== email),
+    };
+    setSettings(next);
+    await persistSettings(next, `✅ Removed ${email} and saved.`, prev);
+  }
+
+  function updateToggle(patch: Partial<NotificationSettings>) {
+    const prev = settings;
+    const next: NotificationSettings = { ...settings, ...patch };
+    setSettings(next);
+    void persistSettings(next, '✅ Notification preferences saved.', prev);
+  }
+
+  async function saveSettings() {
+    let next = settings;
+    const prev = settings;
+    if (newRecipient.trim()) {
+      const { valid, invalid } = parseEmails(newRecipient);
+      if (invalid.length > 0 && valid.length === 0) {
+        setSettingsNotice({
+          type: 'error',
+          message: `Invalid recipient email: ${invalid.join(', ')}`,
+        });
+        return;
+      }
+      if (valid.length > 0) {
+        next = { ...settings, recipients: Array.from(new Set([...settings.recipients, ...valid])) };
+        setSettings(next);
+        setNewRecipient('');
+        if (!testEmail.trim()) setTestEmail(valid[0]);
+      }
+    }
+    setSettingsNotice(null);
+    await persistSettings(
+      next,
+      '✅ Notification settings saved. Automations will email these recipients.',
+      prev,
+    );
   }
 
   async function sendDigestNow() {
@@ -393,8 +481,8 @@ export default function EmailNotificationSettingsPage() {
                   }}
                   style={{ ...inputStyle, flex: 1 }}
                 />
-                <Button type="button" onClick={addRecipient}>
-                  + Add
+                <Button type="button" onClick={() => void addRecipient()} disabled={savingSettings}>
+                  {savingSettings ? 'Saving…' : '+ Add & Save'}
                 </Button>
               </div>
 
@@ -423,9 +511,8 @@ export default function EmailNotificationSettingsPage() {
                       {email}
                       <button
                         type="button"
-                        onClick={() =>
-                          setSettings((s) => ({ ...s, recipients: s.recipients.filter((r) => r !== email) }))
-                        }
+                        onClick={() => void removeRecipient(email)}
+                        disabled={savingSettings}
                         style={{
                           border: 'none',
                           background: 'transparent',
@@ -450,25 +537,25 @@ export default function EmailNotificationSettingsPage() {
               <div style={{ display: 'grid', gap: 10, marginBottom: 18 }}>
                 <Toggle
                   checked={settings.notifyOnNewLead}
-                  onChange={(v) => setSettings((s) => ({ ...s, notifyOnNewLead: v }))}
+                  onChange={(v) => updateToggle({ notifyOnNewLead: v })}
                   title="New client form submission (instant)"
                   desc="WordPress forms, WP Travel Engine enquiries, Fugu landing page & website inquiries."
                 />
                 <Toggle
                   checked={settings.notifyAssignedAgent}
-                  onChange={(v) => setSettings((s) => ({ ...s, notifyAssignedAgent: v }))}
+                  onChange={(v) => updateToggle({ notifyAssignedAgent: v })}
                   title="Also email the assigned sales rep"
                   desc="The auto-assigned staff member is copied on their own new leads and follow-up reminders."
                 />
                 <Toggle
                   checked={settings.notifyOnPayment}
-                  onChange={(v) => setSettings((s) => ({ ...s, notifyOnPayment: v }))}
+                  onChange={(v) => updateToggle({ notifyOnPayment: v })}
                   title="Payment confirmed"
                   desc="Every time a payment is recorded with receipt number and amount."
                 />
                 <Toggle
                   checked={settings.notifyOnAutomations}
-                  onChange={(v) => setSettings((s) => ({ ...s, notifyOnAutomations: v }))}
+                  onChange={(v) => updateToggle({ notifyOnAutomations: v })}
                   title="Automation alerts"
                   desc="Overdue invoices and leads not contacted within the follow-up window (hourly sweep)."
                 />
@@ -479,7 +566,7 @@ export default function EmailNotificationSettingsPage() {
               </h4>
               <Toggle
                 checked={settings.digestEnabled}
-                onChange={(v) => setSettings((s) => ({ ...s, digestEnabled: v }))}
+                onChange={(v) => updateToggle({ digestEnabled: v })}
                 title="Send a recurring activity digest"
                 desc="New leads, uncontacted leads, overdue tasks & invoices, and upcoming fleet departures."
               />
@@ -487,7 +574,7 @@ export default function EmailNotificationSettingsPage() {
                 <label style={{ ...labelStyle, margin: 0 }}>Send every</label>
                 <select
                   value={settings.digestIntervalHours}
-                  onChange={(e) => setSettings((s) => ({ ...s, digestIntervalHours: Number(e.target.value) }))}
+                  onChange={(e) => updateToggle({ digestIntervalHours: Number(e.target.value) })}
                   style={{ ...inputStyle, width: 'auto' }}
                   disabled={!settings.digestEnabled}
                 >
@@ -554,12 +641,25 @@ export default function EmailNotificationSettingsPage() {
                 {relayReady ? (
                   <>
                     ✅ <strong>WordPress Mail Relay v{status?.wpRelayProbe?.version || '1.1.0'} is active</strong> on{' '}
-                    <code>sunseekerstours.com</code>. All CRM notifications will send automatically through WordPress!
+                    <code>sunseekerstours.com</code>.
+                    {status?.wpRelayProbe?.version === '1.1.0' ? (
+                      <div style={{ marginTop: 4, fontSize: 12 }}>
+                        Tip: Update to <code>sunseekers-crm-bridge.zip</code> <strong>v1.2.0</strong> for improved Gmail
+                        sender alignment and error diagnostics.
+                      </div>
+                    ) : (
+                      <> All CRM notifications will send automatically through WordPress!</>
+                    )}
+                    {status?.wpRelayProbe?.recentError ? (
+                      <div style={{ marginTop: 4, fontSize: 12, color: '#991b1b' }}>
+                        Last WordPress mail warning: {status.wpRelayProbe.recentError}
+                      </div>
+                    ) : null}
                   </>
                 ) : (
                   <>
                     <strong>One-step activation:</strong> Upload the updated{' '}
-                    <code>sunseekers-crm-bridge.zip</code> (v1.1.0) in WordPress →{' '}
+                    <code>sunseekers-crm-bridge.zip</code> (v1.2.0) in WordPress →{' '}
                     <strong>Plugins → Add New → Upload Plugin → Replace current with uploaded</strong>. No passwords needed!
                     {status?.wpRelayProbe?.error ? (
                       <div style={{ marginTop: 4, fontSize: 12, opacity: 0.85 }}>

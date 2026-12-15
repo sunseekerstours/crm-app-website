@@ -60,28 +60,46 @@ export class MailController {
 
   @Post('test')
   @RequirePermissions(Permission.SETTINGS_UPDATE)
-  @ApiOperation({ summary: 'Send a test email using configured SMTP provider' })
+  @ApiOperation({ summary: 'Send a test email using WordPress Mailer or configured SMTP provider' })
   async sendTest(@Body() dto: SendTestEmailDto) {
-    const result = await this.mailService.sendMail({
-      to: dto.to,
-      subject: '[Sunseekers CRM] SMTP Test Email Verification',
-      html: `
-        <div style="font-family: sans-serif; padding: 20px; color: #1e293b;">
-          <h2 style="color: #008744;">SMTP Mailer Verification Successful</h2>
-          <p>Your external SMTP email server is correctly configured and ready to deliver real-time form leads and automated CRM alerts.</p>
-          <p><strong>Timestamp:</strong> ${new Date().toISOString()}</p>
-        </div>
-      `,
-    });
+    const cleanTo = dto.to.trim().toLowerCase();
+    try {
+      const result = await this.mailService.sendMail({
+        to: cleanTo,
+        subject: 'Sunseekers CRM — Email Delivery Test',
+        text: `Hello from Sunseekers Tours CRM! Your automated email delivery is working properly. Sent at ${new Date().toISOString()}.`,
+        html: `
+          <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 24px; color: #1e293b; max-width: 560px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px;">
+            <h2 style="color: #008744; margin-top: 0;">Sunseekers CRM Email Delivery Ready</h2>
+            <p style="line-height: 1.6;">Your CRM notification system is connected and ready to deliver real-time website form alerts, payment confirmations, and scheduled activity summaries.</p>
+            <p style="font-size: 13px; color: #64748b; margin-bottom: 0;"><strong>Sent To:</strong> ${cleanTo}<br/><strong>Timestamp:</strong> ${new Date().toISOString()}</p>
+          </div>
+        `,
+      });
 
-    return {
-      success: true,
-      simulated: Boolean(result.simulated),
-      transport: result.transport || 'unknown',
-      message: result.simulated
-        ? `Simulated only — activate the WordPress Mail Relay plugin on sunseekerstours.com or configure SMTP above.`
-        : `Test email successfully delivered to ${dto.to} via ${result.transport === 'wp_mail' ? 'WordPress Built-In Mailer' : 'SMTP'}!`,
-      result,
-    };
+      const via =
+        result.transport === 'wp_mail'
+          ? 'WordPress Built-In Mailer'
+          : result.transport === 'smtp'
+            ? 'SMTP'
+            : result.transport || 'mailer';
+
+      return {
+        success: true,
+        simulated: Boolean(result.simulated),
+        transport: result.transport || 'unknown',
+        message: result.simulated
+          ? `Simulated only — activate the WordPress Mail Relay plugin on sunseekerstours.com or configure SMTP above.`
+          : `Test email sent to ${cleanTo} via ${via}! Check your inbox (and Spam/Junk folder once if this is your first WordPress test).`,
+        result,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        simulated: false,
+        transport: 'error',
+        message: err?.message || 'Failed to deliver test email',
+      };
+    }
   }
 }

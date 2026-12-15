@@ -3,7 +3,7 @@
  * Plugin Name: Sunseekers CRM Direct Bridge
  * Plugin URI:  https://sunseekerstours.com
  * Description: Directly connects WordPress forms & WP Travel Engine tour enquiries/bookings on sunseekerstours.com to Sunseekers CRM in real time — and relays CRM notification emails via WordPress wp_mail() with zero SMTP configuration.
- * Version:     1.1.0
+ * Version:     1.2.0
  * Author:      Sunseekers Tours Engineering
  * License:     GPL-2.0+
  */
@@ -507,12 +507,16 @@ class Sunseekers_CRM_Bridge {
     }
 
     public function rest_mail_status() {
-        return rest_ensure_response(array(
-            'ok'      => true,
-            'version' => '1.1.0',
-            'site'    => home_url(),
-            'mailer'  => 'wp_mail',
+        $resp = rest_ensure_response(array(
+            'ok'                => true,
+            'version'           => '1.2.0',
+            'site'              => home_url(),
+            'mailer'            => 'wp_mail',
+            'admin_email'       => sanitize_email((string) get_option('admin_email')),
+            'recent_mail_error' => get_option('sst_crm_last_mail_error', null),
         ));
+        $resp->header('Cache-Control', 'no-store, no-cache, must-revalidate');
+        return $resp;
     }
 
     public function rest_send_mail($request) {
@@ -527,12 +531,16 @@ class Sunseekers_CRM_Bridge {
         foreach ($to_list as $addr) {
             $clean = sanitize_email(trim((string) $addr));
             if ($clean && is_email($clean)) {
-                $recipients[] = $clean;
+                $host = strtolower((string) substr(strrchr($clean, '@') ?: '', 1));
+                if ($host && substr($host, -6) !== '.local' && $host !== 'localhost') {
+                    $recipients[] = $clean;
+                }
             }
         }
+        $recipients = array_values(array_unique($recipients));
 
         if (empty($recipients)) {
-            return new WP_Error('sst_invalid_to', 'No valid recipient email addresses provided.', array('status' => 400));
+            return new WP_Error('sst_invalid_to', 'No valid deliverable recipient email addresses provided.', array('status' => 400));
         }
 
         $subject = isset($params['subject']) ? sanitize_text_field((string) $params['subject']) : 'Sunseekers CRM Notification';
@@ -540,7 +548,31 @@ class Sunseekers_CRM_Bridge {
         $text    = isset($params['text']) ? (string) $params['text'] : '';
         $body    = $html !== '' ? $html : nl2br(esc_html($text));
 
-        $headers = array('Content-Type: text/html; charset=UTF-8');
+        // Choose a clean domain-aligned From address (never bare wordpress@) unless an SMTP plugin forces its own
+        $site_host = strtolower((string) parse_url(home_url(), PHP_URL_HOST));
+        $site_host = preg_replace('/^www\./', '', $site_host);
+        $wp_admin  = sanitize_email((string) get_option('admin_email'));
+        $admin_host = strtolower((string) substr(strrchr($wp_admin, '@') ?: '', 1));
+
+        $fallback_from_email = ($wp_admin && is_email($wp_admin) && $admin_host === $site_host)
+            ? $wp_admin
+            : ('info@' . ($site_host ?: 'sunseekerstours.com'));
+
+        $requested_from = isset($params['from']) ? trim((string) $params['from']) : '';
+        if (preg_match('/<([^>]+)>/', $requested_from, $m)) {
+            $req_email = sanitize_email($m[1]);
+        } else {
+            $req_email = sanitize_email($requested_from);
+        }
+        $req_host = strtolower((string) substr(strrchr($req_email, '@') ?: '', 1));
+        $sender_email = ($req_email && is_email($req_email) && $req_host === $site_host && strpos($req_email, 'noreply@') !== 0)
+            ? $req_email
+            : $fallback_from_email;
+
+        $headers = array(
+            'Content-Type: text/html; charset=UTF-8',
+            'From: Sunseekers Tours <' . $sender_email . '>',
+        );
         if (!empty($params['replyTo'])) {
             $reply = sanitize_email((string) $params['replyTo']);
             if ($reply && is_email($reply)) {
@@ -548,22 +580,67 @@ class Sunseekers_CRM_Bridge {
             }
         }
 
+        $last_wp_error = null;
+        $on_fail = function($wp_error) use (&$last_wp_error) {
+            if (is_wp_error($wp_error)) {
+                $last_wp_error = $wp_error->get_error_message();
+            }
+        };
+
+        $on_phpmailer = function($phpmailer) use ($text, $sender_email) {
+            if (empty($phpmailer->AltBody) && !empty($text)) {
+                $phpmailer->AltBody = $text;
+            }
+            // Align envelope Sender (-f Return-Path) & From when using default PHP mail() so Gmail SPF/DMARC passes
+            if (isset($phpmailer->Mailer) && $phpmailer->Mailer === 'mail') {
+                if (empty($phpmailer->From) || strpos($phpmailer->From, 'wordpress@') === 0) {
+                    $phpmailer->From     = $sender_email;
+                    $phpmailer->FromName = 'Sunseekers Tours';
+                }
+                if (empty($phpmailer->Sender)) {
+                    $phpmailer->Sender = $phpmailer->From;
+                }
+            }
+        };
+
+        add_action('wp_mail_failed', $on_fail);
+        add_action('phpmailer_init', $on_phpmailer, 999);
         $sent = wp_mail($recipients, $subject, $body, $headers);
+        remove_action('phpmailer_init', $on_phpmailer, 999);
+        remove_action('wp_mail_failed', $on_fail);
+
+        $detail = $sent
+            ? 'Sent via wp_mail() as ' . $sender_email
+            : ($last_wp_error ? $last_wp_error : 'wp_mail() returned false');
+
+        if ($sent) {
+            delete_option('sst_crm_last_mail_error');
+        } else {
+            update_option('sst_crm_last_mail_error', $detail, false);
+        }
+
         $this->append_log(array(
             'form_name' => 'WP Mail Relay (' . $subject . ')',
             'email'     => implode(', ', $recipients),
             'phone'     => '',
-        ), $sent ? 200 : 500, $sent ? 'Sent via wp_mail()' : 'wp_mail() returned false');
+        ), $sent ? 200 : 500, $detail);
 
         if (!$sent) {
-            return new WP_Error('sst_wp_mail_failed', 'WordPress wp_mail() failed to hand off message to server.', array('status' => 500));
+            return new WP_Error(
+                'sst_wp_mail_failed',
+                'WordPress wp_mail() failed: ' . $detail,
+                array('status' => 500, 'detail' => $detail)
+            );
         }
 
-        return rest_ensure_response(array(
+        $resp = rest_ensure_response(array(
             'success'    => true,
             'transport'  => 'wp_mail',
+            'from'       => $sender_email,
             'recipients' => $recipients,
         ));
+        $resp->header('Cache-Control', 'no-store, no-cache, must-revalidate');
+        return $resp;
     }
 
     /**

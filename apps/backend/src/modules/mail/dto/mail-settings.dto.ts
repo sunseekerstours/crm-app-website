@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
@@ -56,6 +57,11 @@ export class SaveSmtpConfigDto {
 
 export class SaveNotificationSettingsDto {
   @IsOptional()
+  @Transform(({ value }) =>
+    Array.isArray(value)
+      ? Array.from(new Set(value.map((v) => String(v).trim().toLowerCase()).filter(Boolean)))
+      : value,
+  )
   @IsArray()
   @IsEmail({}, { each: true })
   recipients?: string[];
