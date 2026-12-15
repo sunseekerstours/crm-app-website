@@ -9,6 +9,7 @@ import { CurrentUser } from '@app/common/decorators/current-user.decorator';
 import { CustomersService } from './customers.service';
 import { CreateCustomerDto } from './dto/create-customer.dto';
 import { UpdateCustomerDto } from './dto/update-customer.dto';
+import { ImportCustomersDto } from './dto/import-customers.dto';
 
 @ApiTags('customers')
 @Controller('customers')
@@ -19,6 +20,16 @@ export class CustomersController {
   @RequirePermissions(Permission.CUSTOMER_CREATE)
   create(@Body() dto: CreateCustomerDto, @Req() req: Request, @CurrentUser('id') userId: string) {
     return this.customersService.create(dto, toRequestContext(req, userId));
+  }
+
+  @Post('import')
+  @RequirePermissions(Permission.CUSTOMER_CREATE)
+  importBulk(
+    @Body() dto: ImportCustomersDto,
+    @Req() req: Request,
+    @CurrentUser('id') userId: string,
+  ) {
+    return this.customersService.importBulk(dto, toRequestContext(req, userId));
   }
 
   @Get('tags')

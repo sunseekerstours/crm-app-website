@@ -1,7 +1,10 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { PrismaService } from '@app/prisma/prisma.service';
+import { InvoiceStatus, LeadStage, TaskStatus } from '@prisma/client';
 import * as nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
+import { SaveNotificationSettingsDto, SaveSmtpConfigDto } from './dto/mail-settings.dto';
 
 export interface SendMailOptions {
   to: string | string[];
@@ -45,25 +48,71 @@ export interface PaymentReceiptData {
   date: string;
 }
 
+export interface EmailNotificationSettings {
+  recipients: string[];
+  notifyAssignedAgent: boolean;
+  notifyOnNewLead: boolean;
+  notifyOnPayment: boolean;
+  notifyOnAutomations: boolean;
+  digestEnabled: boolean;
+  digestIntervalHours: number;
+  lastDigestSentAt: string | null;
+}
+
+const CRM_BASE_URL =
+  process.env.CRM_APP_URL || 'https://sunseekers-crm-69-62-106-189.sslip.io';
+
 @Injectable()
 export class MailService implements OnModuleInit {
   private readonly logger = new Logger(MailService.name);
   private transporter: Transporter | null = null;
   private isConfigured = false;
+  private activeHost: string | null = null;
+  private activePort: number | null = null;
+  private activeSecure = false;
+  private activeUser: string | null = null;
   private defaultFrom = 'Sunseekers Tours <noreply@sunseekerstours.com>';
   private defaultReplyTo = '';
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly prisma: PrismaService,
+  ) {}
 
   async onModuleInit() {
-    this.initTransporter();
+    await this.initTransporter();
+  }
+
+  private async getSettingMap(keys: string[]): Promise<Record<string, string>> {
+    try {
+      const rows = await this.prisma.siteSetting.findMany({
+        where: { key: { in: keys } },
+      });
+      const out: Record<string, string> = {};
+      for (const r of rows) {
+        if (r.value !== null && r.value !== undefined) {
+          out[r.key] = r.value;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private async upsertSetting(key: string, value: string, group = 'mail', description?: string) {
+    await this.prisma.siteSetting.upsert({
+      where: { key },
+      update: { value, group, ...(description ? { description } : {}) },
+      create: { key, value, group, description: description || key, isPublic: false },
+    });
   }
 
   /**
-   * Initializes or re-initializes the nodemailer transport from environment config.
+   * Initializes or re-initializes the nodemailer transport from DB SiteSettings (falling back to .env).
    */
-  public initTransporter() {
-    const smtp = this.config.get<{
+  public async initTransporter(): Promise<{ verified: boolean; error?: string }> {
+    const envSmtp = this.config.get<{
       enabled: boolean;
       host: string;
       port: number;
@@ -74,88 +123,503 @@ export class MailService implements OnModuleInit {
       replyTo?: string;
     }>('smtp');
 
-    if (!smtp || !smtp.host || !smtp.user) {
+    const db = await this.getSettingMap([
+      'smtp_host',
+      'smtp_port',
+      'smtp_secure',
+      'smtp_user',
+      'smtp_pass',
+      'smtp_from',
+      'smtp_reply_to',
+    ]);
+
+    const host = (db.smtp_host || envSmtp?.host || '').trim();
+    const user = (db.smtp_user || envSmtp?.user || '').trim();
+    const pass = db.smtp_pass !== undefined && db.smtp_pass !== '' ? db.smtp_pass : envSmtp?.pass || '';
+    const port = db.smtp_port ? parseInt(db.smtp_port, 10) : envSmtp?.port || 587;
+    const secure =
+      db.smtp_secure !== undefined
+        ? db.smtp_secure === 'true'
+        : envSmtp?.secure ?? port === 465;
+
+    this.defaultFrom =
+      (db.smtp_from || envSmtp?.from || '').trim() ||
+      'Sunseekers Tours <noreply@sunseekerstours.com>';
+    this.defaultReplyTo = (db.smtp_reply_to || envSmtp?.replyTo || '').trim();
+
+    if (!host || !user) {
       this.logger.warn(
-        'External SMTP is not fully configured (missing SMTP_HOST or SMTP_USER). Outgoing emails will fallback to logger.',
+        'External SMTP is not yet configured (missing host or user). Configure SMTP in Admin -> Settings -> Email.',
       );
       this.transporter = null;
       this.isConfigured = false;
-      return;
+      this.activeHost = null;
+      this.activePort = port;
+      this.activeSecure = secure;
+      this.activeUser = null;
+      return { verified: false, error: 'Missing SMTP host or username' };
     }
-
-    this.defaultFrom = smtp.from || 'Sunseekers Tours <noreply@sunseekerstours.com>';
-    this.defaultReplyTo = smtp.replyTo || '';
 
     try {
       this.transporter = nodemailer.createTransport({
-        host: smtp.host,
-        port: smtp.port || (smtp.secure ? 465 : 587),
-        secure: smtp.secure ?? smtp.port === 465,
-        auth: {
-          user: smtp.user,
-          pass: smtp.pass,
-        },
-        tls: {
-          // Do not fail on self-signed / custom domain certificates
-          rejectUnauthorized: false,
-        },
+        host,
+        port: port || (secure ? 465 : 587),
+        secure,
+        auth: { user, pass },
+        tls: { rejectUnauthorized: false },
       });
 
+      this.activeHost = host;
+      this.activePort = port;
+      this.activeSecure = secure;
+      this.activeUser = user;
       this.isConfigured = true;
-      this.logger.log(
-        `External SMTP mailer initialized successfully for ${smtp.user}@${smtp.host}:${smtp.port}`,
-      );
 
-      // Verify connection in the background without blocking boot
-      this.transporter.verify((error) => {
-        if (error) {
-          this.logger.error(`SMTP connection verification failed: ${error.message}`);
-        } else {
-          this.logger.log('SMTP server connection verified ready to send emails.');
-        }
-      });
+      try {
+        await this.transporter.verify();
+        this.logger.log(`SMTP server verified ready (${user}@${host}:${port})`);
+        return { verified: true };
+      } catch (verifyErr: any) {
+        this.logger.error(`SMTP connection verification warning: ${verifyErr?.message}`);
+        return { verified: false, error: verifyErr?.message };
+      }
     } catch (err: any) {
       this.logger.error(`Failed to create SMTP transporter: ${err?.message}`);
       this.transporter = null;
       this.isConfigured = false;
+      return { verified: false, error: err?.message };
+    }
+  }
+
+  public getStatus() {
+    return {
+      configured: this.isConfigured,
+      host: this.activeHost,
+      port: this.activePort || 587,
+      secure: this.activeSecure,
+      user: this.activeUser,
+      from: this.defaultFrom,
+      replyTo: this.defaultReplyTo || null,
+    };
+  }
+
+  public async saveSmtpConfig(dto: SaveSmtpConfigDto) {
+    await this.upsertSetting('smtp_host', dto.host.trim(), 'mail', 'SMTP Server Host');
+    await this.upsertSetting(
+      'smtp_port',
+      String(dto.port || (dto.secure ? 465 : 587)),
+      'mail',
+      'SMTP Server Port',
+    );
+    await this.upsertSetting(
+      'smtp_secure',
+      String(dto.secure ?? dto.port === 465),
+      'mail',
+      'SMTP SSL/TLS',
+    );
+    await this.upsertSetting('smtp_user', dto.user.trim(), 'mail', 'SMTP Username');
+    if (dto.pass && dto.pass.trim() !== '') {
+      await this.upsertSetting('smtp_pass', dto.pass, 'mail', 'SMTP Password');
+    }
+    if (dto.from !== undefined) {
+      await this.upsertSetting('smtp_from', dto.from.trim(), 'mail', 'Default Sender From');
+    }
+    if (dto.replyTo !== undefined) {
+      await this.upsertSetting('smtp_reply_to', dto.replyTo.trim(), 'mail', 'Default Reply-To');
+    }
+
+    const check = await this.initTransporter();
+    return {
+      success: true,
+      verified: check.verified,
+      verifyError: check.error || null,
+      status: this.getStatus(),
+    };
+  }
+
+  // ===========================================================================
+  // Notification Recipients & Automated Digest Configuration
+  // ===========================================================================
+  public async getNotificationSettings(): Promise<EmailNotificationSettings> {
+    const db = await this.getSettingMap([
+      'email_notify_recipients',
+      'email_notify_assigned_agent',
+      'email_notify_on_new_lead',
+      'email_notify_on_payment',
+      'email_notify_on_automations',
+      'email_digest_enabled',
+      'email_digest_interval_hours',
+      'email_digest_last_sent_at',
+    ]);
+
+    const recipients = (db.email_notify_recipients || '')
+      .split(/[,;\n]+/)
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.includes('@'));
+
+    return {
+      recipients: Array.from(new Set(recipients)),
+      notifyAssignedAgent: db.email_notify_assigned_agent !== 'false',
+      notifyOnNewLead: db.email_notify_on_new_lead !== 'false',
+      notifyOnPayment: db.email_notify_on_payment !== 'false',
+      notifyOnAutomations: db.email_notify_on_automations !== 'false',
+      digestEnabled: db.email_digest_enabled !== 'false',
+      digestIntervalHours: db.email_digest_interval_hours
+        ? Math.max(1, parseInt(db.email_digest_interval_hours, 10) || 12)
+        : 12,
+      lastDigestSentAt: db.email_digest_last_sent_at || null,
+    };
+  }
+
+  public async saveNotificationSettings(dto: SaveNotificationSettingsDto) {
+    if (dto.recipients !== undefined) {
+      const clean = Array.from(
+        new Set(dto.recipients.map((e) => e.trim().toLowerCase()).filter((e) => e.includes('@'))),
+      );
+      await this.upsertSetting(
+        'email_notify_recipients',
+        clean.join(','),
+        'notifications',
+        'Staff/management email addresses receiving automated CRM alerts',
+      );
+    }
+    if (dto.notifyAssignedAgent !== undefined) {
+      await this.upsertSetting(
+        'email_notify_assigned_agent',
+        String(dto.notifyAssignedAgent),
+        'notifications',
+      );
+    }
+    if (dto.notifyOnNewLead !== undefined) {
+      await this.upsertSetting(
+        'email_notify_on_new_lead',
+        String(dto.notifyOnNewLead),
+        'notifications',
+      );
+    }
+    if (dto.notifyOnPayment !== undefined) {
+      await this.upsertSetting(
+        'email_notify_on_payment',
+        String(dto.notifyOnPayment),
+        'notifications',
+      );
+    }
+    if (dto.notifyOnAutomations !== undefined) {
+      await this.upsertSetting(
+        'email_notify_on_automations',
+        String(dto.notifyOnAutomations),
+        'notifications',
+      );
+    }
+    if (dto.digestEnabled !== undefined) {
+      await this.upsertSetting(
+        'email_digest_enabled',
+        String(dto.digestEnabled),
+        'notifications',
+      );
+    }
+    if (dto.digestIntervalHours !== undefined) {
+      await this.upsertSetting(
+        'email_digest_interval_hours',
+        String(dto.digestIntervalHours),
+        'notifications',
+      );
+    }
+    return this.getNotificationSettings();
+  }
+
+  private async resolveAlertRecipients(extraStaffEmails: (string | null | undefined)[] = []): Promise<string[]> {
+    const cfg = await this.getNotificationSettings();
+    const list = [...cfg.recipients];
+    if (cfg.notifyAssignedAgent) {
+      for (const e of extraStaffEmails) {
+        if (e && e.includes('@')) {
+          list.push(e.trim().toLowerCase());
+        }
+      }
+    }
+    return Array.from(new Set(list));
+  }
+
+  /**
+   * Instant Email Notification when a client submits ANY WordPress form, Landing Page offer, or Website inquiry.
+   */
+  public async sendNewLeadAlertEmail(input: {
+    leadId: string;
+    name: string;
+    email?: string | null;
+    phone?: string | null;
+    source?: string | null;
+    campaign?: string | null;
+    tourOrDestination?: string | null;
+    assignedStaffName?: string | null;
+    assignedStaffEmail?: string | null;
+    noteSummary?: string | null;
+  }): Promise<boolean> {
+    const cfg = await this.getNotificationSettings();
+    if (!cfg.notifyOnNewLead) return false;
+
+    const recipients = await this.resolveAlertRecipients([input.assignedStaffEmail]);
+    if (recipients.length === 0) return false;
+
+    const subject = `🔔 New Client Inquiry: ${input.name} — ${input.tourOrDestination || input.campaign || 'Website Form'}`;
+
+    const rowsHtml = [
+      ['Client Name', input.name],
+      ['Email', input.email || 'Not provided'],
+      ['Phone / WhatsApp', input.phone || 'Not provided'],
+      ['Tour / Interest', input.tourOrDestination || 'General Inquiry'],
+      ['Source / Form', input.campaign || input.source || 'WordPress Website'],
+      ['Assigned Rep', input.assignedStaffName || 'Unassigned'],
+    ]
+      .map(
+        ([label, val]) => `
+        <tr>
+          <td style="padding: 8px 0; color: #64748b; border-bottom: 1px solid #e2e8f0; width: 38%;">${this.escapeHtml(label)}</td>
+          <td style="padding: 8px 0; color: #0f172a; font-weight: 600; border-bottom: 1px solid #e2e8f0;">${this.escapeHtml(String(val))}</td>
+        </tr>`,
+      )
+      .join('');
+
+    const noteBlock = input.noteSummary
+      ? `<div style="margin-top: 16px; padding: 14px; background: #fff7ed; border-left: 4px solid #ea580c; border-radius: 6px; font-size: 13.5px; color: #334155; white-space: pre-line;">${this.escapeHtml(input.noteSummary)}</div>`
+      : '';
+
+    const contentHtml = `
+      <p style="font-size: 15px; color: #334155; line-height: 1.6; margin-bottom: 16px;">
+        A client just submitted a new inquiry into <strong>Sunseekers CRM</strong>. Please reach out promptly.
+      </p>
+      <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px 20px;">
+        <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+          ${rowsHtml}
+        </table>
+      </div>
+      ${noteBlock}
+    `;
+
+    const html = this.buildBaseTemplate({
+      title: 'New Client Form Submission',
+      contentHtml,
+      actionBtn: { text: 'Open Lead in Sunseekers CRM →', url: `${CRM_BASE_URL}/leads` },
+    });
+
+    try {
+      await this.sendMail({
+        to: recipients,
+        replyTo: input.email && input.email.includes('@') ? input.email : undefined,
+        subject,
+        html,
+      });
+      return true;
+    } catch (err: any) {
+      this.logger.warn(`Failed to send new-lead email alert: ${err?.message}`);
+      return false;
     }
   }
 
   /**
-   * Returns current SMTP status for health and settings check.
+   * Event-driven & Sweep Automation Email Alert (Overdue Invoices, Stale Leads, Payments, Quote Follow-Ups)
    */
-  public getStatus() {
-    const smtp = this.config.get<{
-      enabled: boolean;
-      host: string;
-      port: number;
-      secure: boolean;
-      user: string;
-      from: string;
-    }>('smtp');
+  public async sendAutomationEventEmail(input: {
+    category: 'PAYMENT' | 'AUTOMATION';
+    subject: string;
+    heading: string;
+    intro: string;
+    items: string[];
+    actionText?: string;
+    actionPath?: string;
+    extraStaffEmails?: (string | null | undefined)[];
+  }): Promise<boolean> {
+    const cfg = await this.getNotificationSettings();
+    if (input.category === 'PAYMENT' && !cfg.notifyOnPayment) return false;
+    if (input.category === 'AUTOMATION' && !cfg.notifyOnAutomations) return false;
 
-    return {
-      configured: this.isConfigured,
-      host: smtp?.host || null,
-      port: smtp?.port || null,
-      user: smtp?.user ? `${smtp.user.slice(0, 3)}***` : null,
-      from: this.defaultFrom,
-    };
+    const recipients = await this.resolveAlertRecipients(input.extraStaffEmails || []);
+    if (recipients.length === 0 || input.items.length === 0) return false;
+
+    const listHtml = input.items
+      .map(
+        (item) =>
+          `<li style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; color: #0f172a; font-size: 14px;">${this.escapeHtml(item)}</li>`,
+      )
+      .join('');
+
+    const contentHtml = `
+      <p style="font-size: 15px; color: #334155; line-height: 1.6; margin-bottom: 16px;">
+        ${this.escapeHtml(input.intro)}
+      </p>
+      <ul style="list-style: none; margin: 0; padding: 14px 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+        ${listHtml}
+      </ul>
+    `;
+
+    const html = this.buildBaseTemplate({
+      title: input.heading,
+      contentHtml,
+      actionBtn: {
+        text: input.actionText || 'Open Sunseekers CRM →',
+        url: `${CRM_BASE_URL}${input.actionPath || '/'}`,
+      },
+    });
+
+    try {
+      await this.sendMail({
+        to: recipients,
+        subject: `[Sunseekers Automation] ${input.subject}`,
+        html,
+      });
+      return true;
+    } catch (err: any) {
+      this.logger.warn(`Failed to send automation alert email: ${err?.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * Periodic Automated Summary Digest ("notifies users from time to time")
+   */
+  public async sendPeriodicDigestEmail(force = false): Promise<{
+    sent: boolean;
+    reason?: string;
+    recipients?: string[];
+  }> {
+    const cfg = await this.getNotificationSettings();
+    if (!force && !cfg.digestEnabled) {
+      return { sent: false, reason: 'Periodic digest is disabled' };
+    }
+
+    const now = new Date();
+    if (!force && cfg.lastDigestSentAt) {
+      const last = new Date(cfg.lastDigestSentAt);
+      const elapsedHours = (now.getTime() - last.getTime()) / 3600000;
+      if (!isNaN(elapsedHours) && elapsedHours < cfg.digestIntervalHours) {
+        return {
+          sent: false,
+          reason: `Next digest due in ${(cfg.digestIntervalHours - elapsedHours).toFixed(1)}h`,
+        };
+      }
+    }
+
+    const recipients = cfg.recipients;
+    if (recipients.length === 0) {
+      return { sent: false, reason: 'No notification recipient emails configured yet' };
+    }
+
+    const lookbackHours = cfg.digestIntervalHours || 12;
+    const since = new Date(now.getTime() - lookbackHours * 3600000);
+    const next7Days = new Date(now.getTime() + 7 * 24 * 3600000);
+
+    const [recentLeads, uncontactedCount, overdueTasksCount, overdueInvoicesCount, upcomingFleetCount] =
+      await Promise.all([
+        this.prisma.lead.findMany({
+          where: { createdAt: { gte: since } },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+          include: { assignedUser: { select: { firstName: true, lastName: true } } },
+        }),
+        this.prisma.lead.count({ where: { stage: LeadStage.NEW } }),
+        this.prisma.task.count({
+          where: { status: TaskStatus.PENDING, dueDate: { lt: now } },
+        }),
+        this.prisma.invoice.count({
+          where: {
+            OR: [
+              { status: InvoiceStatus.OVERDUE },
+              {
+                status: { in: [InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID] },
+                dueDate: { lt: now },
+              },
+            ],
+          },
+        }),
+        this.prisma.fleetBooking.count({
+          where: { startDate: { gte: now, lte: next7Days } },
+        }),
+      ]);
+
+    const recentLeadsHtml =
+      recentLeads.length > 0
+        ? `<h3 style="font-size: 15px; color: #0f172a; margin: 22px 0 10px;">Recent Inquiries (Last ${lookbackHours}h)</h3>
+           <ul style="list-style: none; padding: 12px 16px; margin: 0; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+             ${recentLeads
+               .map((l) => {
+                 const nm = `${l.firstName || ''} ${l.lastName || ''}`.trim() || l.email || 'Lead';
+                 const rep = l.assignedUser
+                   ? `${l.assignedUser.firstName || ''} ${l.assignedUser.lastName || ''}`.trim()
+                   : 'Unassigned';
+                 return `<li style="padding: 7px 0; border-bottom: 1px solid #e2e8f0; font-size: 13.5px; color: #334155;">
+                   <strong>${this.escapeHtml(nm)}</strong> • ${this.escapeHtml(l.interestedTour || l.destination || l.campaign || 'General')}
+                   <span style="color: #64748b;">(${this.escapeHtml(l.phone || l.email || 'No contact')} — Rep: ${this.escapeHtml(rep)})</span>
+                 </li>`;
+               })
+               .join('')}
+           </ul>`
+        : `<p style="font-size: 13.5px; color: #64748b; margin-top: 16px;">No new web/form inquiries arrived in the last ${lookbackHours} hours.</p>`;
+
+    const contentHtml = `
+      <p style="font-size: 15px; color: #334155; line-height: 1.6; margin-bottom: 18px;">
+        Here is your automated <strong>Sunseekers CRM</strong> activity &amp; follow-up summary:
+      </p>
+      <table style="width: 100%; border-collapse: collapse; font-size: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+        <tr>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #475569;">🆕 New Leads (Last ${lookbackHours}h)</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #008744; text-align: right;">${recentLeads.length}</td>
+        </tr>
+        <tr>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #475569;">📞 Open "NEW" Leads Awaiting Outreach</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #ea580c; text-align: right;">${uncontactedCount}</td>
+        </tr>
+        <tr>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #475569;">⏰ Overdue Follow-Up Tasks</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #dc2626; text-align: right;">${overdueTasksCount}</td>
+        </tr>
+        <tr>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #475569;">🧾 Overdue Invoices</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #0f172a; text-align: right;">${overdueInvoicesCount}</td>
+        </tr>
+        <tr>
+          <td style="padding: 12px 16px; color: #475569;">🚌 Fleet Departures (Next 7 Days)</td>
+          <td style="padding: 12px 16px; font-weight: 800; color: #0f172a; text-align: right;">${upcomingFleetCount}</td>
+        </tr>
+      </table>
+      ${recentLeadsHtml}
+    `;
+
+    const html = this.buildBaseTemplate({
+      title: 'Automated CRM Activity & Follow-Up Digest',
+      contentHtml,
+      actionBtn: { text: 'Review Leads & Tasks in CRM →', url: `${CRM_BASE_URL}/leads` },
+    });
+
+    await this.sendMail({
+      to: recipients,
+      subject: `[Sunseekers CRM] Automated Operations & Leads Summary (${now.toISOString().slice(0, 10)})`,
+      html,
+    });
+
+    await this.upsertSetting(
+      'email_digest_last_sent_at',
+      now.toISOString(),
+      'notifications',
+      'Timestamp of last automated email digest',
+    );
+
+    return { sent: true, recipients };
   }
 
   /**
    * Primary method to send an email with fallback to console if unconfigured.
    */
-  async sendMail(options: SendMailOptions): Promise<{ success: boolean; messageId?: string }> {
+  async sendMail(options: SendMailOptions): Promise<{ success: boolean; messageId?: string; simulated?: boolean }> {
     const from = options.from || this.defaultFrom;
     const replyTo = options.replyTo || this.defaultReplyTo || undefined;
     const to = Array.isArray(options.to) ? options.to.join(', ') : options.to;
 
     if (!this.transporter || !this.isConfigured) {
       this.logger.warn(
-        `[SMTP Simulated] To: ${to} | Subject: "${options.subject}" (External SMTP not active. Configure SMTP_HOST, SMTP_USER, SMTP_PASS to send real mail)`,
+        `[SMTP Simulated] To: ${to} | Subject: "${options.subject}" (Configure SMTP in Admin -> Settings -> Email to send live emails)`,
       );
-      return { success: true, messageId: 'simulated-' + Date.now() };
+      return { success: true, simulated: true, messageId: 'simulated-' + Date.now() };
     }
 
     try {
@@ -169,16 +633,13 @@ export class MailService implements OnModuleInit {
       });
 
       this.logger.log(`Email delivered to ${to} [MessageId: ${info.messageId}]`);
-      return { success: true, messageId: info.messageId };
+      return { success: true, simulated: false, messageId: info.messageId };
     } catch (error: any) {
       this.logger.error(`Failed to send email to ${to}: ${error.message}`);
       throw error;
     }
   }
 
-  /**
-   * Sends a branded general notification email to a staff or customer.
-   */
   async sendNotificationEmail(
     to: string,
     title: string,
@@ -203,11 +664,8 @@ export class MailService implements OnModuleInit {
     }
   }
 
-  /**
-   * Sends password reset email.
-   */
   async sendPasswordResetEmail(to: string, resetToken: string, appUrl?: string): Promise<boolean> {
-    const baseUrl = appUrl || process.env.ADMIN_URL || 'https://admin.sunseekerstours.com';
+    const baseUrl = appUrl || process.env.ADMIN_URL || 'https://sunseekers-admin-69-62-106-189.sslip.io';
     const resetLink = `${baseUrl}/reset-password?token=${resetToken}`;
     const subject = 'Reset Your Sunseekers CRM Password';
 
@@ -238,9 +696,6 @@ export class MailService implements OnModuleInit {
     }
   }
 
-  /**
-   * Sends booking confirmation email.
-   */
   async sendBookingConfirmation(data: BookingEmailData): Promise<boolean> {
     const subject = `Booking Confirmation - Ref: ${data.bookingReference}`;
     const amountStr =
@@ -309,9 +764,6 @@ export class MailService implements OnModuleInit {
     }
   }
 
-  /**
-   * Sends invoice receipt or notification email.
-   */
   async sendInvoiceEmail(data: InvoiceEmailData): Promise<boolean> {
     const subject = `Invoice ${data.invoiceNumber} from Sunseekers Tours`;
     const amountStr = `${data.currency} ${data.amount.toLocaleString()}`;
@@ -365,9 +817,6 @@ export class MailService implements OnModuleInit {
     }
   }
 
-  /**
-   * Helper to build a clean responsive HTML email template with Sunseekers styling.
-   */
   private buildBaseTemplate(opts: {
     title: string;
     contentHtml: string;
@@ -384,18 +833,15 @@ export class MailService implements OnModuleInit {
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color: #f1f5f9; padding: 40px 12px;">
     <tr>
       <td align="center">
-        <!-- Main Card -->
         <table role="presentation" width="100%" style="max-width: 580px; background-color: #ffffff; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);">
-          <!-- Header Banner -->
           <tr>
-            <td style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 32px 36px; text-align: left; border-bottom: 3px solid #f97316;">
-              <span style="font-size: 22px; font-weight: 800; letter-spacing: -0.5px; color: #ffffff; text-transform: uppercase;">SUNSEEKERS</span>
-              <span style="display: block; font-size: 12px; color: #f97316; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; margin-top: 2px;">Tours & Travel Management</span>
+            <td style="background: linear-gradient(135deg, #0b251e 0%, #006837 100%); padding: 28px 34px; text-align: left; border-bottom: 3px solid #f37023;">
+              <span style="font-size: 21px; font-weight: 800; letter-spacing: -0.5px; color: #ffffff; text-transform: uppercase;">SUNSEEKERS TOURS</span>
+              <span style="display: block; font-size: 11.5px; color: #fbbf24; font-weight: 600; letter-spacing: 1.3px; text-transform: uppercase; margin-top: 3px;">CRM Automated Notification Desk</span>
             </td>
           </tr>
-          <!-- Body Content -->
           <tr>
-            <td style="padding: 36px;">
+            <td style="padding: 32px 34px;">
               <h2 style="margin: 0 0 16px 0; font-size: 20px; font-weight: 700; color: #0f172a; letter-spacing: -0.3px;">
                 ${this.escapeHtml(opts.title)}
               </h2>
@@ -403,8 +849,8 @@ export class MailService implements OnModuleInit {
               ${
                 opts.actionBtn
                   ? `
-              <div style="margin: 32px 0 16px; text-align: center;">
-                <a href="${this.escapeHtml(opts.actionBtn.url)}" style="display: inline-block; background-color: #ea580c; color: #ffffff; font-weight: 600; font-size: 15px; padding: 12px 28px; border-radius: 6px; text-decoration: none; box-shadow: 0 2px 4px rgba(234, 88, 12, 0.25);">
+              <div style="margin: 28px 0 10px; text-align: center;">
+                <a href="${this.escapeHtml(opts.actionBtn.url)}" style="display: inline-block; background-color: #008744; color: #ffffff; font-weight: 700; font-size: 14.5px; padding: 12px 26px; border-radius: 8px; text-decoration: none;">
                   ${this.escapeHtml(opts.actionBtn.text)}
                 </a>
               </div>`
@@ -412,14 +858,13 @@ export class MailService implements OnModuleInit {
               }
             </td>
           </tr>
-          <!-- Footer -->
           <tr>
-            <td style="background-color: #f8fafc; padding: 24px 36px; text-align: center; border-top: 1px solid #e2e8f0;">
+            <td style="background-color: #f8fafc; padding: 20px 34px; text-align: center; border-top: 1px solid #e2e8f0;">
               <p style="margin: 0 0 4px 0; font-size: 12px; color: #64748b;">
-                Sunseekers Tours • Quality Travel Experiences
+                Sunseekers Tours Ltd. • Opp. Trust Towers, 9 Farrar Ave, Accra, Ghana
               </p>
               <p style="margin: 0; font-size: 11px; color: #94a3b8;">
-                Accra, Ghana • Tel: +233 (0) 302 770 033 • info@sunseekerstours.com
+                Tel: +233 302 227 084 / +233 244 311 267 • sunseekerstours.com
               </p>
             </td>
           </tr>

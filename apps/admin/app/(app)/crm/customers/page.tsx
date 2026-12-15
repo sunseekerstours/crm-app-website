@@ -17,6 +17,7 @@ import {
   Table,
 } from '@/components/ui';
 import { CustomerDetailsModal } from '@/components/CustomerDetailsModal';
+import { CustomerCsvImportModal } from '@/components/CustomerCsvImportModal';
 import { PhoneBadge } from '@/components/PhoneBadge';
 import { formatDisplayPhone } from '@/lib/phone';
 
@@ -110,6 +111,7 @@ export default function CrmCustomersPage() {
   const [notes, setNotes] = useState<NoteItem[]>([]);
   const [noteText, setNoteText] = useState('');
   const [addingNote, setAddingNote] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
 
   const loadProducts = useCallback(async () => {
     try {
@@ -300,9 +302,12 @@ export default function CrmCustomersPage() {
     <div>
       <PageHeader
         title="Customers"
-        subtitle="Manage customer profiles, Jetpack CRM data tags, preferences, and products"
+        subtitle="Manage customer profiles, CSV imports, data tags, preferences, and products"
         action={
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <Button type="button" onClick={() => setImportOpen(true)}>
+              📥 Import CSV
+            </Button>
             <Link href={selectedTag ? `/crm/campaigns?tag=${selectedTag}` : '/crm/campaigns'}>
               <Button variant="secondary">
                 📢 Broadcast Bulk Email / SMS
@@ -338,6 +343,14 @@ export default function CrmCustomersPage() {
             </Button>
           </div>
         }
+      />
+
+      <CustomerCsvImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={() => {
+          void load();
+        }}
       />
 
       {/* Filter and Search Bar */}

@@ -3,6 +3,7 @@ import { PrismaService } from '@app/prisma/prisma.service';
 import { TelegramService } from '@app/modules/telegram/telegram.service';
 import { NotificationsService } from '@app/modules/notifications/notifications.service';
 import { TimelineService } from '@app/modules/timeline/timeline.service';
+import { MailService } from '@app/modules/mail/mail.service';
 import {
   AuditableAction,
   DealStage,
@@ -25,6 +26,7 @@ export class SalesAutomationService {
     private readonly telegram: TelegramService,
     private readonly notifications: NotificationsService,
     private readonly timeline: TimelineService,
+    private readonly mail: MailService,
   ) {}
 
   /**
@@ -130,6 +132,7 @@ export class SalesAutomationService {
     const isAutoAssignEnabled = await this.isRuleEnabled('automation_auto_assign_lead', true);
     let assignedUserId = lead.assignedUserId;
     let assignedUserName: string | undefined;
+    let assignedUserEmail: string | undefined;
 
     // 1. Auto-assign if not currently assigned
     if (!assignedUserId && isAutoAssignEnabled) {
@@ -158,6 +161,7 @@ export class SalesAutomationService {
         activeSalesReps.sort((a, b) => a.assignedLeads.length - b.assignedLeads.length);
         const chosen = activeSalesReps[0];
         assignedUserId = chosen.id;
+        assignedUserEmail = chosen.email;
         assignedUserName =
           `${chosen.firstName || ''} ${chosen.lastName || ''}`.trim() || chosen.email;
 
@@ -177,6 +181,7 @@ export class SalesAutomationService {
         select: { firstName: true, lastName: true, email: true },
       });
       if (user) {
+        assignedUserEmail = user.email;
         assignedUserName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.email;
       }
     }
@@ -230,7 +235,33 @@ export class SalesAutomationService {
       })
       .catch(() => {});
 
-    // 4. Telegram Alert to Operations/Sales Team
+    // 4. Email Alert to Configured Notification Recipients & Assigned Rep
+    const latestNote = await this.prisma.note
+      .findFirst({
+        where: { leadId: lead.id },
+        orderBy: { createdAt: 'desc' },
+        select: { content: true },
+      })
+      .catch(() => null);
+
+    await this.mail
+      .sendNewLeadAlertEmail({
+        leadId: lead.id,
+        name: leadName,
+        email: lead.email,
+        phone: lead.phone || lead.whatsapp,
+        source: String(lead.source || 'WEBSITE'),
+        campaign: lead.campaign,
+        tourOrDestination: lead.interestedTour || lead.destination,
+        assignedStaffName: assignedUserName,
+        assignedStaffEmail: assignedUserEmail,
+        noteSummary: latestNote?.content || null,
+      })
+      .catch((err) => {
+        this.logger.warn(`Email alert error on new lead: ${err?.message}`);
+      });
+
+    // 5. Optional Telegram Alert (if configured)
     await this.telegram.sendNewLeadAlert({
       id: lead.id,
       firstName: lead.firstName,
@@ -525,7 +556,25 @@ export class SalesAutomationService {
       })
       .catch(() => {});
 
-    // 5. Send Telegram Alert
+    // 5. Email Notification for Confirmed Payment
+    await this.mail
+      .sendAutomationEventEmail({
+        category: 'PAYMENT',
+        subject: `Payment Confirmed — ${Number(payment.amount).toLocaleString()} ${payment.currency} (${customerName})`,
+        heading: 'Payment Confirmed in Sunseekers CRM',
+        intro: `A payment has been recorded and confirmed for ${customerName}.`,
+        items: [
+          `Amount: ${Number(payment.amount).toLocaleString()} ${payment.currency}`,
+          `Receipt: ${receiptNumber || 'REC-CONFIRMED'}`,
+          `Method: ${payment.method}`,
+          ...(invoiceNumber ? [`Invoice: ${invoiceNumber}`] : []),
+        ],
+        actionText: 'View Payments in CRM →',
+        actionPath: '/payments',
+      })
+      .catch(() => {});
+
+    // 6. Send Telegram Alert
     await this.telegram.sendPaymentReceivedAlert({
       receiptNumber: receiptNumber || 'REC-CONFIRMED',
       amount: payment.amount ? Number(payment.amount) : 0,

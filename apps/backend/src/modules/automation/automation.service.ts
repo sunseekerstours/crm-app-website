@@ -15,6 +15,7 @@ import {
 import { SalesAutomationService } from './sales-automation.service';
 import { JetpackCrmService } from '@app/modules/jetpack-crm/jetpack-crm.service';
 import { TelegramService } from '@app/modules/telegram/telegram.service';
+import { MailService } from '@app/modules/mail/mail.service';
 
 const OPERATIONS_ROLES = ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'OPERATIONS_STAFF'];
 const FINANCE_ROLES = ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'FINANCE'];
@@ -41,6 +42,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     private readonly salesAutomation: SalesAutomationService,
     private readonly jetpackCrm: JetpackCrmService,
     private readonly telegram: TelegramService,
+    private readonly mail: MailService,
   ) {}
 
   onModuleInit(): void {
@@ -114,6 +116,11 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       jetpackSynced: (jetpackSync?.customersCreated ?? 0) + (jetpackSync?.leadsCreated ?? 0),
     };
 
+    // Periodic Automated Summary Digest ("notify users from time to time")
+    await this.mail.sendPeriodicDigestEmail(false).catch((err) => {
+      this.logger.warn(`Periodic email digest check failed: ${err?.message}`);
+    });
+
     this.logger.log(`Reminder sweep complete: ${JSON.stringify(summary)}`);
     await this.audit.record({
       action: AuditableAction.AUTOMATION_TRIGGERED,
@@ -141,10 +148,12 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     });
     const recipients = await this.financeUsers();
     let count = 0;
+    const emailAlerts: string[] = [];
     for (const inv of invoices) {
       const title = `Invoice overdue`;
       const message = `Invoice ${inv.invoiceNumber} is overdue (${Number(inv.amount ?? 0).toFixed(2)} ${inv.currency}).`;
       const targets = this.uniqueIds([...recipients, inv.createdById]);
+      let newlyDispatched = false;
       for (const uid of targets) {
         if (await this.shouldDispatch(uid, NotificationType.INVOICE_OVERDUE, 'INVOICE', inv.id)) {
           await this.notifications.dispatch({
@@ -155,7 +164,14 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
             entity: { type: 'INVOICE', id: inv.id },
           });
           count++;
+          newlyDispatched = true;
         }
+      }
+      if (newlyDispatched) {
+        const custName = inv.customer
+          ? `${inv.customer.firstName || ''} ${inv.customer.lastName || ''}`.trim()
+          : 'Client';
+        emailAlerts.push(`${inv.invoiceNumber} (${custName}) — ${Number(inv.amount ?? 0).toFixed(2)} ${inv.currency}`);
       }
 
       // Also trigger Telegram Overdue Alert
@@ -176,6 +192,19 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
         .catch((err) => {
           this.logger.debug(`Failed to send overdue invoice alert to Telegram: ${err?.message}`);
         });
+    }
+    if (emailAlerts.length > 0) {
+      await this.mail
+        .sendAutomationEventEmail({
+          category: 'AUTOMATION',
+          subject: `${emailAlerts.length} Overdue Invoice Alert(s)`,
+          heading: 'Overdue Invoices Require Attention',
+          intro: 'The following invoices have passed their due date:',
+          items: emailAlerts,
+          actionText: 'Review Invoices in CRM →',
+          actionPath: '/invoices',
+        })
+        .catch(() => {});
     }
     return count;
   }
@@ -238,6 +267,8 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       },
     });
     let count = 0;
+    const staleItems: string[] = [];
+    const agentUserIds: string[] = [];
     for (const l of leads) {
       if (!l.assignedUserId) continue;
       const title = `Lead needs follow-up`;
@@ -254,7 +285,27 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
           entity: { type: 'LEAD', id: l.id },
         });
         count++;
+        staleItems.push(`${name} (${l.interestedTour || l.destination || 'General Inquiry'}) — ${staleLeadDays}+ days without contact`);
+        agentUserIds.push(l.assignedUserId);
       }
+    }
+    if (staleItems.length > 0) {
+      const assignedUsers = await this.prisma.user.findMany({
+        where: { id: { in: this.uniqueIds(agentUserIds) } },
+        select: { email: true },
+      });
+      await this.mail
+        .sendAutomationEventEmail({
+          category: 'AUTOMATION',
+          subject: `${staleItems.length} Lead(s) Need Follow-Up`,
+          heading: 'Automated Lead Follow-Up Reminder',
+          intro: `The following active leads have not been contacted in ${staleLeadDays}+ days:`,
+          items: staleItems.slice(0, 15),
+          actionText: 'Follow Up in Staff CRM →',
+          actionPath: '/leads',
+          extraStaffEmails: assignedUsers.map((u) => u.email),
+        })
+        .catch(() => {});
     }
     return count;
   }

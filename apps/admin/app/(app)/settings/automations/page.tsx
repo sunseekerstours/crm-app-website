@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { api } from '@/lib/api';
 import { PageHeader, Button, Spinner } from '@/components/ui';
 
@@ -508,9 +509,12 @@ export default function AutomationsPage() {
     <div style={{ maxWidth: '1100px', margin: '0 auto', paddingBottom: '60px' }}>
       <PageHeader
         title="Sales & Operations Automations"
-        subtitle="Manage the 12 core sales workflows, automated task SLAs, duplicate detection, and Telegram bot alerts."
+        subtitle="Manage the 12 core sales workflows, automated task SLAs, duplicate detection, and Email / Telegram alerts."
         action={
-          <div style={{ display: 'flex', gap: '10px' }}>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+            <Link href="/settings/email">
+              <Button variant="secondary">✉️ Email Notifications &amp; SMTP</Button>
+            </Link>
             <Button variant="secondary" onClick={handleRunSweep} disabled={runningSweep}>
               {runningSweep ? <Spinner size={14} /> : '⚡'} Run Sweep Now
             </Button>

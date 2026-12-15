@@ -6,7 +6,15 @@ import { ApiNotFoundException, ErrorCode } from '@app/common/errors';
 import { RequestContext } from '@app/common/request-context';
 import { CreateCustomerDto } from './dto/create-customer.dto';
 import { UpdateCustomerDto } from './dto/update-customer.dto';
-import { AuditableAction, TaskPriority, TaskStatus } from '@prisma/client';
+import { ImportCustomersDto } from './dto/import-customers.dto';
+import {
+  AuditableAction,
+  CustomerStatus,
+  LeadSource,
+  LeadStage,
+  TaskPriority,
+  TaskStatus,
+} from '@prisma/client';
 
 export interface ListParams {
   page: number;
@@ -291,6 +299,179 @@ export class CustomersService {
       }
     }
     return Array.from(set).sort();
+  }
+
+  async importBulk(dto: ImportCustomersDto, ctx: RequestContext) {
+    const duplicateMode = dto.duplicateMode || 'MERGE';
+    const baseTags = Array.from(
+      new Set(['CSV_IMPORT', ...(dto.defaultTags || []).map((t) => t.trim()).filter(Boolean)]),
+    );
+
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    let leadsCreated = 0;
+    const errors: string[] = [];
+
+    const rows = (dto.rows || []).slice(0, 5000);
+
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      try {
+        const email = (r.email || '').trim().toLowerCase() || undefined;
+        const phone = (r.phone || '').trim() || undefined;
+        const whatsapp = (r.whatsapp || '').trim() || undefined;
+        let firstName = (r.firstName || '').trim();
+        let lastName = (r.lastName || '').trim();
+
+        if (!firstName && r.fullName) {
+          const parts = r.fullName.trim().split(/\s+/);
+          firstName = parts[0] || '';
+          lastName = parts.slice(1).join(' ');
+        }
+
+        if (!firstName && !lastName && !email && !phone) {
+          skipped++;
+          continue;
+        }
+
+        if (!firstName) {
+          firstName = email ? email.split('@')[0] : 'Imported';
+        }
+
+        const rowTags = (r.tags || '')
+          .split(/[,|;]/)
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const mergedRowTags = Array.from(new Set([...baseTags, ...rowTags]));
+
+        const rawStatus = (r.status || '').trim().toUpperCase();
+        const status: CustomerStatus =
+          rawStatus === 'INACTIVE'
+            ? CustomerStatus.INACTIVE
+            : rawStatus === 'BLOCKED'
+              ? CustomerStatus.BLOCKED
+              : CustomerStatus.ACTIVE;
+
+        const cleanPhone = (phone || whatsapp || '').replace(/[\s\-()+]/g, '');
+        const orMatchers: any[] = [];
+        if (email) orMatchers.push({ email: { equals: email, mode: 'insensitive' } });
+        if (cleanPhone.length >= 7) {
+          orMatchers.push({ phone: { contains: cleanPhone.slice(-9) } });
+        }
+
+        const existing =
+          orMatchers.length > 0
+            ? await this.prisma.customer.findFirst({ where: { OR: orMatchers } })
+            : null;
+
+        let customerId: string;
+
+        if (existing) {
+          customerId = existing.id;
+          if (duplicateMode === 'SKIP') {
+            skipped++;
+          } else {
+            const combinedTags = Array.from(
+              new Set([...(existing.tags || []), ...mergedRowTags]),
+            );
+            await this.prisma.customer.update({
+              where: { id: existing.id },
+              data: {
+                phone: existing.phone || phone,
+                whatsapp: existing.whatsapp || whatsapp || phone,
+                country: existing.country || r.country?.trim() || undefined,
+                address: existing.address || r.address?.trim() || undefined,
+                tags: combinedTags,
+              },
+            });
+            if (r.notes?.trim()) {
+              await this.prisma.note.create({
+                data: {
+                  content: `[CSV Import] ${r.notes.trim()}`,
+                  customerId: existing.id,
+                  createdById: ctx.userId ?? undefined,
+                },
+              });
+            }
+            updated++;
+          }
+        } else {
+          const newCustomer = await this.prisma.customer.create({
+            data: {
+              firstName,
+              lastName,
+              email,
+              phone,
+              whatsapp: whatsapp || phone,
+              country: r.country?.trim() || undefined,
+              address: r.address?.trim() || undefined,
+              status,
+              leadSource: LeadSource.IMPORT,
+              tags: mergedRowTags,
+            },
+          });
+          customerId = newCustomer.id;
+          if (r.notes?.trim()) {
+            await this.prisma.note.create({
+              data: {
+                content: r.notes.trim(),
+                customerId: newCustomer.id,
+                createdById: ctx.userId ?? undefined,
+              },
+            });
+          }
+          created++;
+        }
+
+        if (dto.alsoCreateLeads) {
+          const existingLead = email
+            ? await this.prisma.lead.findFirst({
+                where: { email: { equals: email, mode: 'insensitive' } },
+              })
+            : null;
+          if (!existingLead) {
+            await this.prisma.lead.create({
+              data: {
+                firstName,
+                lastName,
+                email,
+                phone,
+                whatsapp: whatsapp || phone,
+                source: LeadSource.IMPORT,
+                stage: LeadStage.NEW,
+                customerId,
+                campaign: 'CSV Import',
+                tags: mergedRowTags,
+              },
+            });
+            leadsCreated++;
+          }
+        }
+      } catch (err: any) {
+        errors.push(`Row ${i + 1}: ${err?.message || 'Import error'}`);
+      }
+    }
+
+    await this.audit.record({
+      userId: ctx.userId,
+      action: AuditableAction.CUSTOMER_CREATED,
+      entityType: 'CustomerImport',
+      after: { totalRows: rows.length, created, updated, skipped, leadsCreated },
+      ipAddress: ctx.ipAddress,
+      userAgent: ctx.userAgent,
+      requestId: ctx.requestId,
+    });
+
+    return {
+      success: true,
+      totalRows: rows.length,
+      created,
+      updated,
+      skipped,
+      leadsCreated,
+      errors: errors.slice(0, 25),
+    };
   }
 
   private buildWhere(params: ListParams) {

@@ -5,6 +5,7 @@ import { Button, Card, Input, PageHeader, Table, Pagination, Spinner, ErrorState
 import { useList } from '@/lib/use-list';
 import { api } from '@/lib/api';
 import { CustomerDetailsModal } from '@/components/CustomerDetailsModal';
+import { CustomerCsvImportModal } from '@/components/CustomerCsvImportModal';
 import { PhoneBadge } from '@/components/PhoneBadge';
 import { formatDisplayPhone } from '@/lib/phone';
 
@@ -42,6 +43,7 @@ export default function CustomersPage() {
   const [search, setSearch] = useState('');
   const [selectedTag, setSelectedTag] = useState('');
   const [availableTags, setAvailableTags] = useState<string[]>([]);
+  const [importOpen, setImportOpen] = useState(false);
 
   // Build query string
   const queryParams = new URLSearchParams();
@@ -184,7 +186,29 @@ export default function CustomersPage() {
 
   return (
     <div>
-      <PageHeader title="Customers" subtitle="Contacts and travellers synchronized across Jetpack CRM and WordPress" />
+      <PageHeader
+        title="Customers"
+        subtitle="Contacts and travellers synchronized across WordPress, CSV imports, and CRM"
+        action={
+          <Button type="button" onClick={() => setImportOpen(true)}>
+            📥 Import CSV
+          </Button>
+        }
+      />
+
+      <CustomerCsvImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={() => {
+          reload();
+          api
+            .get<string[]>('/customers/tags')
+            .then((tags) => {
+              if (Array.isArray(tags)) setAvailableTags(tags);
+            })
+            .catch(() => {});
+        }}
+      />
 
       {/* Filter and Search Bar */}
       <Card style={{ marginBottom: 16 }}>
