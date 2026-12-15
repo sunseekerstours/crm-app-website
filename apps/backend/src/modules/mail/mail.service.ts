@@ -482,49 +482,57 @@ export class MailService implements OnModuleInit {
 
     const subject = `New Client Inquiry: ${input.name} - ${input.tourOrDestination || input.campaign || 'Website Form'}`;
 
-    const rowsHtml = [
+    const detailLines = [
       ['Client Name', input.name],
       ['Email', input.email || 'Not provided'],
       ['Phone / WhatsApp', input.phone || 'Not provided'],
       ['Tour / Interest', input.tourOrDestination || 'General Inquiry'],
       ['Source / Form', input.campaign || input.source || 'WordPress Website'],
       ['Assigned Rep', input.assignedStaffName || 'Unassigned'],
-    ]
+    ];
+
+    const rowsHtml = detailLines
       .map(
-        ([label, val]) => `
-        <tr>
-          <td style="padding: 8px 0; color: #64748b; border-bottom: 1px solid #e2e8f0; width: 38%;">${this.escapeHtml(label)}</td>
-          <td style="padding: 8px 0; color: #0f172a; font-weight: 600; border-bottom: 1px solid #e2e8f0;">${this.escapeHtml(String(val))}</td>
-        </tr>`,
+        ([label, val]) =>
+          `<p style="margin: 6px 0; font-size: 14px; color: #334155;"><strong>${this.escapeHtml(label)}:</strong> ${this.escapeHtml(String(val))}</p>`,
       )
       .join('');
 
-    const noteBlock = input.noteSummary
-      ? `<div style="margin-top: 16px; padding: 14px; background: #fff7ed; border-left: 4px solid #ea580c; border-radius: 6px; font-size: 13.5px; color: #334155; white-space: pre-line;">${this.escapeHtml(input.noteSummary)}</div>`
+    const cleanNote = (input.noteSummary || '')
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+      .trim();
+
+    const noteBlock = cleanNote
+      ? `<div style="margin-top: 14px; padding: 12px 14px; background: #f8fafc; border-left: 3px solid #008744; font-size: 13.5px; color: #334155; white-space: pre-line;">${this.escapeHtml(cleanNote)}</div>`
       : '';
 
     const contentHtml = `
-      <p style="font-size: 15px; color: #334155; line-height: 1.6; margin-bottom: 16px;">
-        A client just submitted a new inquiry into <strong>Sunseekers CRM</strong>. Please reach out promptly.
+      <p style="font-size: 15px; color: #334155; line-height: 1.6; margin-bottom: 14px;">
+        A client just submitted a new inquiry into <strong>Sunseekers CRM</strong>:
       </p>
-      <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px 20px;">
-        <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-          ${rowsHtml}
-        </table>
+      <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 18px;">
+        ${rowsHtml}
       </div>
       ${noteBlock}
     `;
 
+    const text = [
+      'New Client Form Submission - Sunseekers CRM',
+      ...detailLines.map(([l, v]) => `${l}: ${v}`),
+      ...(cleanNote ? ['', cleanNote] : []),
+    ].join('\n');
+
     const html = this.buildBaseTemplate({
       title: 'New Client Form Submission',
       contentHtml,
-      actionBtn: { text: 'Open Lead in Sunseekers CRM →', url: `${CRM_BASE_URL}/leads` },
+      actionBtn: { text: 'Open Lead in Sunseekers CRM', url: `${CRM_BASE_URL}/leads` },
     });
 
     try {
       await this.sendMail({
         to: recipients,
         subject,
+        text,
         html,
       });
       return true;
