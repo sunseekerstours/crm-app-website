@@ -480,7 +480,7 @@ export class MailService implements OnModuleInit {
     const recipients = await this.resolveAlertRecipients([input.assignedStaffEmail]);
     if (recipients.length === 0) return false;
 
-    const subject = `🔔 New Client Inquiry: ${input.name} — ${input.tourOrDestination || input.campaign || 'Website Form'}`;
+    const subject = `New Client Inquiry: ${input.name} - ${input.tourOrDestination || input.campaign || 'Website Form'}`;
 
     const rowsHtml = [
       ['Client Name', input.name],
@@ -524,7 +524,6 @@ export class MailService implements OnModuleInit {
     try {
       await this.sendMail({
         to: recipients,
-        replyTo: input.email && input.email.includes('@') ? input.email : undefined,
         subject,
         html,
       });
@@ -779,44 +778,55 @@ export class MailService implements OnModuleInit {
       this.deliveryMode !== 'SMTP';
 
     if (canRelay) {
-      try {
-        const res = await fetch(this.wpRelayUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-sunseekers-webhook-secret': relaySecret,
-          },
-          body: JSON.stringify({
-            to,
-            from,
-            subject: options.subject,
-            html: options.html,
-            text: options.text || this.stripHtml(options.html || ''),
-            replyTo,
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
+      let deliveredCount = 0;
+      let lastError: Error | null = null;
 
-        const payload: any = await res.json().catch(() => ({}));
-        if (!res.ok || !payload?.success) {
-          const errMsg = payload?.detail || payload?.message || `HTTP ${res.status}`;
-          this.logger.warn(
-            `[WordPress Mail Relay] Could not send to ${to} (${errMsg}). Make sure sunseekers-crm-bridge v1.2.0 is active on sunseekerstours.com.`,
-          );
-          throw new Error(`WordPress Mail Relay failed: ${errMsg}`);
+      for (const recipient of deliverable) {
+        try {
+          const res = await fetch(this.wpRelayUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-sunseekers-webhook-secret': relaySecret,
+            },
+            body: JSON.stringify({
+              to: recipient,
+              from,
+              subject: options.subject,
+              html: options.html,
+              text: options.text || this.stripHtml(options.html || ''),
+              ...(replyTo ? { replyTo } : {}),
+            }),
+            signal: AbortSignal.timeout(15000),
+          });
+
+          const payload: any = await res.json().catch(() => ({}));
+          if (!res.ok || !payload?.success) {
+            const errMsg = payload?.detail || payload?.message || `HTTP ${res.status}`;
+            this.logger.warn(
+              `[WordPress Mail Relay] Could not send to ${recipient} (${errMsg}).`,
+            );
+            lastError = new Error(`WordPress Mail Relay failed: ${errMsg}`);
+            continue;
+          }
+
+          deliveredCount++;
+          this.logger.log(`Email delivered via WordPress wp_mail() relay to ${recipient}`);
+        } catch (err: any) {
+          this.logger.warn(`WordPress Mail Relay error for ${recipient}: ${err?.message}`);
+          lastError = err;
         }
+      }
 
-        this.logger.log(`Email delivered via WordPress wp_mail() relay to ${to}`);
+      if (deliveredCount > 0) {
         return {
           success: true,
           simulated: false,
           transport: 'wp_mail',
           messageId: 'wp-mail-' + Date.now(),
         };
-      } catch (err: any) {
-        this.logger.warn(`WordPress Mail Relay error for ${to}: ${err?.message}`);
-        throw err;
       }
+      throw lastError || new Error('WordPress Mail Relay failed');
     }
 
     this.logger.warn(

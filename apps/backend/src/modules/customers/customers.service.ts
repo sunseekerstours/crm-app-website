@@ -160,7 +160,7 @@ export class CustomersService {
         where,
         skip: (params.page - 1) * params.limit,
         take: params.limit,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
         include: {
           company: { select: { id: true, name: true } },
           products: { select: { product: { select: { id: true, name: true, category: true } } } },
