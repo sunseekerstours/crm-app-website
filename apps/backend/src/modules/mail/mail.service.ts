@@ -1017,6 +1017,8 @@ export class MailService implements OnModuleInit {
     contentHtml: string;
     actionBtn?: { text: string; url: string };
   }): string {
+    const actionBtn =
+      opts.actionBtn && !opts.actionBtn.url.includes('sslip.io') ? opts.actionBtn : undefined;
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1030,7 +1032,7 @@ export class MailService implements OnModuleInit {
       <td align="center">
         <table role="presentation" width="100%" style="max-width: 580px; background-color: #ffffff; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);">
           <tr>
-            <td style="background: linear-gradient(135deg, #0b251e 0%, #006837 100%); padding: 28px 34px; text-align: left; border-bottom: 3px solid #f37023;">
+            <td style="background-color: #0b251e; padding: 28px 34px; text-align: left; border-bottom: 3px solid #f37023;">
               <span style="font-size: 21px; font-weight: 800; letter-spacing: -0.5px; color: #ffffff; text-transform: uppercase;">SUNSEEKERS TOURS</span>
               <span style="display: block; font-size: 11.5px; color: #fbbf24; font-weight: 600; letter-spacing: 1.3px; text-transform: uppercase; margin-top: 3px;">CRM Automated Notification Desk</span>
             </td>
@@ -1042,14 +1044,14 @@ export class MailService implements OnModuleInit {
               </h2>
               ${opts.contentHtml}
               ${
-                opts.actionBtn
+                actionBtn
                   ? `
               <div style="margin: 28px 0 10px; text-align: center;">
-                <a href="${this.escapeHtml(opts.actionBtn.url)}" style="display: inline-block; background-color: #008744; color: #ffffff; font-weight: 700; font-size: 14.5px; padding: 12px 26px; border-radius: 8px; text-decoration: none;">
-                  ${this.escapeHtml(opts.actionBtn.text)}
+                <a href="${this.escapeHtml(actionBtn.url)}" style="display: inline-block; background-color: #008744; color: #ffffff; font-weight: 700; font-size: 14.5px; padding: 12px 26px; border-radius: 8px; text-decoration: none;">
+                  ${this.escapeHtml(actionBtn.text)}
                 </a>
               </div>`
-                  : ''
+                  : `<p style="margin: 20px 0 0; font-size: 13px; color: #64748b;">Log in to your Sunseekers CRM dashboard to view and follow up on this record.</p>`
               }
             </td>
           </tr>
@@ -1081,6 +1083,11 @@ export class MailService implements OnModuleInit {
   }
 
   private stripHtml(html: string): string {
-    return html.replace(/<[^>]*>?/gm, '').trim();
+    return html
+      .replace(/<head[\s\S]*?<\/head>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<[^>]*>?/gm, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 }
