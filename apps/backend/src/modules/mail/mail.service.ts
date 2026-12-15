@@ -4,7 +4,11 @@ import { PrismaService } from '@app/prisma/prisma.service';
 import { InvoiceStatus, LeadStage, TaskStatus } from '@prisma/client';
 import * as nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
-import { SaveNotificationSettingsDto, SaveSmtpConfigDto } from './dto/mail-settings.dto';
+import {
+  SaveMailRelayConfigDto,
+  SaveNotificationSettingsDto,
+  SaveSmtpConfigDto,
+} from './dto/mail-settings.dto';
 
 export interface SendMailOptions {
   to: string | string[];
@@ -61,6 +65,8 @@ export interface EmailNotificationSettings {
 
 const CRM_BASE_URL =
   process.env.CRM_APP_URL || 'https://sunseekers-crm-69-62-106-189.sslip.io';
+const DEFAULT_WP_RELAY_URL =
+  process.env.WP_MAIL_RELAY_URL || 'https://sunseekerstours.com/wp-json/sunseekers-crm/v1/send-mail';
 
 @Injectable()
 export class MailService implements OnModuleInit {
@@ -73,6 +79,9 @@ export class MailService implements OnModuleInit {
   private activeUser: string | null = null;
   private defaultFrom = 'Sunseekers Tours <noreply@sunseekerstours.com>';
   private defaultReplyTo = '';
+  private deliveryMode: 'AUTO' | 'WP_RELAY' | 'SMTP' = 'AUTO';
+  private wpRelayEnabled = true;
+  private wpRelayUrl = DEFAULT_WP_RELAY_URL;
 
   constructor(
     private readonly config: ConfigService,
@@ -131,7 +140,16 @@ export class MailService implements OnModuleInit {
       'smtp_pass',
       'smtp_from',
       'smtp_reply_to',
+      'mail_delivery_mode',
+      'wp_mail_relay_enabled',
+      'wp_mail_relay_url',
     ]);
+
+    const mode = (db.mail_delivery_mode || 'AUTO').toUpperCase();
+    this.deliveryMode =
+      mode === 'WP_RELAY' || mode === 'SMTP' ? (mode as 'WP_RELAY' | 'SMTP') : 'AUTO';
+    this.wpRelayEnabled = db.wp_mail_relay_enabled !== 'false';
+    this.wpRelayUrl = (db.wp_mail_relay_url || DEFAULT_WP_RELAY_URL).trim() || DEFAULT_WP_RELAY_URL;
 
     const host = (db.smtp_host || envSmtp?.host || '').trim();
     const user = (db.smtp_user || envSmtp?.user || '').trim();
@@ -191,9 +209,68 @@ export class MailService implements OnModuleInit {
     }
   }
 
-  public getStatus() {
+  private getRelaySecret(): string {
+    return (
+      this.config.get<string>('jetpackCrm.webhookSecret') ||
+      process.env.JETPACK_CRM_WEBHOOK_SECRET ||
+      ''
+    ).trim();
+  }
+
+  public async probeWpRelay(): Promise<{ reachable: boolean; version?: string; error?: string }> {
+    const secret = this.getRelaySecret();
+    if (!this.wpRelayEnabled || !this.wpRelayUrl || !secret) {
+      return { reachable: false, error: 'Relay disabled or webhook secret missing' };
+    }
+    const statusUrl = this.wpRelayUrl.replace(/\/send-mail\/?$/, '/mail-status');
+    try {
+      const res = await fetch(statusUrl, {
+        method: 'GET',
+        headers: {
+          'x-sunseekers-webhook-secret': secret,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) {
+        return {
+          reachable: false,
+          error:
+            res.status === 404
+              ? 'Update sunseekers-crm-bridge plugin on WordPress to v1.1.0 to enable mail relay'
+              : `HTTP ${res.status}`,
+        };
+      }
+      const data: any = await res.json().catch(() => ({}));
+      return { reachable: Boolean(data?.ok), version: data?.version };
+    } catch (err: any) {
+      return { reachable: false, error: err?.message || 'Connection failed' };
+    }
+  }
+
+  public async getStatus(checkRelay = false) {
+    const relayConfigured = this.wpRelayEnabled && Boolean(this.wpRelayUrl) && Boolean(this.getRelaySecret());
+    const relayProbe = checkRelay ? await this.probeWpRelay() : null;
+    const effectiveMode =
+      this.deliveryMode === 'WP_RELAY'
+        ? 'WP_RELAY'
+        : this.deliveryMode === 'SMTP'
+          ? 'SMTP'
+          : this.isConfigured
+            ? 'SMTP'
+            : relayConfigured
+              ? 'WP_RELAY'
+              : 'SIMULATED';
+
     return {
-      configured: this.isConfigured,
+      configured: this.isConfigured || relayConfigured,
+      smtpConfigured: this.isConfigured,
+      deliveryMode: this.deliveryMode,
+      effectiveMode,
+      wpRelayEnabled: this.wpRelayEnabled,
+      wpRelayUrl: this.wpRelayUrl,
+      wpRelaySecretSet: Boolean(this.getRelaySecret()),
+      wpRelayProbe: relayProbe,
       host: this.activeHost,
       port: this.activePort || 587,
       secure: this.activeSecure,
@@ -201,6 +278,20 @@ export class MailService implements OnModuleInit {
       from: this.defaultFrom,
       replyTo: this.defaultReplyTo || null,
     };
+  }
+
+  public async saveRelayConfig(dto: SaveMailRelayConfigDto) {
+    if (dto.deliveryMode !== undefined) {
+      await this.upsertSetting('mail_delivery_mode', dto.deliveryMode, 'mail', 'Email Delivery Mode');
+    }
+    if (dto.wpRelayEnabled !== undefined) {
+      await this.upsertSetting('wp_mail_relay_enabled', String(dto.wpRelayEnabled), 'mail');
+    }
+    if (dto.wpRelayUrl !== undefined && dto.wpRelayUrl.trim()) {
+      await this.upsertSetting('wp_mail_relay_url', dto.wpRelayUrl.trim(), 'mail');
+    }
+    await this.initTransporter();
+    return this.getStatus(true);
   }
 
   public async saveSmtpConfig(dto: SaveSmtpConfigDto) {
@@ -608,36 +699,90 @@ export class MailService implements OnModuleInit {
   }
 
   /**
-   * Primary method to send an email with fallback to console if unconfigured.
+   * Primary method to send an email via SMTP or WordPress wp_mail() relay (zero SMTP config needed).
    */
-  async sendMail(options: SendMailOptions): Promise<{ success: boolean; messageId?: string; simulated?: boolean }> {
+  async sendMail(
+    options: SendMailOptions,
+  ): Promise<{ success: boolean; messageId?: string; simulated?: boolean; transport?: string }> {
     const from = options.from || this.defaultFrom;
     const replyTo = options.replyTo || this.defaultReplyTo || undefined;
     const to = Array.isArray(options.to) ? options.to.join(', ') : options.to;
 
-    if (!this.transporter || !this.isConfigured) {
-      this.logger.warn(
-        `[SMTP Simulated] To: ${to} | Subject: "${options.subject}" (Configure SMTP in Admin -> Settings -> Email to send live emails)`,
-      );
-      return { success: true, simulated: true, messageId: 'simulated-' + Date.now() };
+    const useSmtp =
+      this.isConfigured &&
+      this.transporter &&
+      (this.deliveryMode === 'SMTP' || this.deliveryMode === 'AUTO');
+
+    if (useSmtp && this.transporter) {
+      try {
+        const info = await this.transporter.sendMail({
+          from,
+          to,
+          replyTo,
+          subject: options.subject,
+          text: options.text || this.stripHtml(options.html || ''),
+          html: options.html,
+        });
+
+        this.logger.log(`Email delivered via SMTP to ${to} [MessageId: ${info.messageId}]`);
+        return { success: true, simulated: false, transport: 'smtp', messageId: info.messageId };
+      } catch (error: any) {
+        this.logger.error(`SMTP delivery failed to ${to}: ${error.message}`);
+        if (this.deliveryMode === 'SMTP') throw error;
+      }
     }
 
-    try {
-      const info = await this.transporter.sendMail({
-        from,
-        to,
-        replyTo,
-        subject: options.subject,
-        text: options.text || this.stripHtml(options.html || ''),
-        html: options.html,
-      });
+    const relaySecret = this.getRelaySecret();
+    const canRelay =
+      this.wpRelayEnabled &&
+      Boolean(this.wpRelayUrl) &&
+      Boolean(relaySecret) &&
+      this.deliveryMode !== 'SMTP';
 
-      this.logger.log(`Email delivered to ${to} [MessageId: ${info.messageId}]`);
-      return { success: true, simulated: false, messageId: info.messageId };
-    } catch (error: any) {
-      this.logger.error(`Failed to send email to ${to}: ${error.message}`);
-      throw error;
+    if (canRelay) {
+      try {
+        const res = await fetch(this.wpRelayUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-sunseekers-webhook-secret': relaySecret,
+          },
+          body: JSON.stringify({
+            to,
+            subject: options.subject,
+            html: options.html,
+            text: options.text || this.stripHtml(options.html || ''),
+            replyTo,
+          }),
+          signal: AbortSignal.timeout(12000),
+        });
+
+        const payload: any = await res.json().catch(() => ({}));
+        if (!res.ok || !payload?.success) {
+          const errMsg = payload?.message || `HTTP ${res.status}`;
+          this.logger.warn(
+            `[WordPress Mail Relay] Could not send to ${to} (${errMsg}). Make sure sunseekers-crm-bridge v1.1.0 is active on sunseekerstours.com.`,
+          );
+          throw new Error(`WordPress Mail Relay failed: ${errMsg}`);
+        }
+
+        this.logger.log(`Email delivered via WordPress wp_mail() relay to ${to}`);
+        return {
+          success: true,
+          simulated: false,
+          transport: 'wp_mail',
+          messageId: 'wp-mail-' + Date.now(),
+        };
+      } catch (err: any) {
+        this.logger.warn(`WordPress Mail Relay error for ${to}: ${err?.message}`);
+        throw err;
+      }
     }
+
+    this.logger.warn(
+      `[Mail Simulated] To: ${to} | Subject: "${options.subject}" (Activate WordPress Mail Relay plugin or SMTP in Admin -> Settings -> Email)`,
+    );
+    return { success: true, simulated: true, transport: 'simulated', messageId: 'simulated-' + Date.now() };
   }
 
   async sendNotificationEmail(

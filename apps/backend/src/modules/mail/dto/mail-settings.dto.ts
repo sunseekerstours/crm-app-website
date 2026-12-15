@@ -2,12 +2,27 @@ import {
   IsArray,
   IsBoolean,
   IsEmail,
+  IsIn,
   IsInt,
   IsOptional,
   IsString,
   Max,
   Min,
 } from 'class-validator';
+
+export class SaveMailRelayConfigDto {
+  @IsOptional()
+  @IsIn(['AUTO', 'WP_RELAY', 'SMTP'])
+  deliveryMode?: 'AUTO' | 'WP_RELAY' | 'SMTP';
+
+  @IsOptional()
+  @IsString()
+  wpRelayUrl?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  wpRelayEnabled?: boolean;
+}
 
 export class SaveSmtpConfigDto {
   @IsString()

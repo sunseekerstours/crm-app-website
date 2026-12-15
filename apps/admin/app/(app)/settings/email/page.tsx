@@ -7,6 +7,13 @@ import { Badge, Button, Card, PageHeader, Spinner } from '@/components/ui';
 
 interface MailStatus {
   configured: boolean;
+  smtpConfigured?: boolean;
+  deliveryMode?: 'AUTO' | 'WP_RELAY' | 'SMTP';
+  effectiveMode?: 'WP_RELAY' | 'SMTP' | 'SIMULATED';
+  wpRelayEnabled?: boolean;
+  wpRelayUrl?: string;
+  wpRelaySecretSet?: boolean;
+  wpRelayProbe?: { reachable: boolean; version?: string; error?: string } | null;
   host: string | null;
   port: number | null;
   secure?: boolean;
@@ -114,14 +121,22 @@ export default function EmailNotificationSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<MailStatus | null>(null);
 
-  // SMTP form
+  // Delivery mode / WordPress Mail Relay
+  const [deliveryMode, setDeliveryMode] = useState<'AUTO' | 'WP_RELAY' | 'SMTP'>('AUTO');
+  const [wpRelayUrl, setWpRelayUrl] = useState(
+    'https://sunseekerstours.com/wp-json/sunseekers-crm/v1/send-mail',
+  );
+  const [savingRelay, setSavingRelay] = useState(false);
+  const [relayNotice, setRelayNotice] = useState<Notice>(null);
+
+  // Optional SMTP form
   const [smtp, setSmtp] = useState({
     host: '',
     port: 587,
     secure: false,
     user: '',
     pass: '',
-    from: 'Sunseekers Tours <info@sunseekerstours.com>',
+    from: 'Sunseekers Tours <noreply@sunseekerstours.com>',
     replyTo: '',
   });
   const [savingSmtp, setSavingSmtp] = useState(false);
@@ -148,15 +163,17 @@ export default function EmailNotificationSettingsPage() {
   const [settingsNotice, setSettingsNotice] = useState<Notice>(null);
   const [sendingDigest, setSendingDigest] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (probe = true) => {
     setLoading(true);
     try {
       const [st, ns] = await Promise.all([
-        api.get<MailStatus>('/mail/status').catch(() => null),
+        api.get<MailStatus>(`/mail/status${probe ? '?probe=1' : ''}`).catch(() => null),
         api.get<NotificationSettings>('/mail/notification-settings').catch(() => null),
       ]);
       if (st) {
         setStatus(st);
+        if (st.deliveryMode) setDeliveryMode(st.deliveryMode);
+        if (st.wpRelayUrl) setWpRelayUrl(st.wpRelayUrl);
         setSmtp((prev) => ({
           ...prev,
           host: st.host || prev.host,
@@ -174,8 +191,38 @@ export default function EmailNotificationSettingsPage() {
   }, []);
 
   useEffect(() => {
-    void load();
+    void load(true);
   }, [load]);
+
+  async function saveRelay(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingRelay(true);
+    setRelayNotice(null);
+    try {
+      const res = await api.post<MailStatus>('/mail/relay-config', {
+        deliveryMode,
+        wpRelayUrl: wpRelayUrl.trim(),
+        wpRelayEnabled: true,
+      });
+      setStatus(res);
+      const probe = res.wpRelayProbe;
+      if (probe?.reachable) {
+        setRelayNotice({
+          type: 'success',
+          message: `✅ Connected to WordPress Built-In Mailer (Plugin v${probe.version || '1.1.0'}) — no SMTP password needed!`,
+        });
+      } else {
+        setRelayNotice({
+          type: 'warning',
+          message: `Saved! Note: ${probe?.error || 'WordPress relay endpoint not reachable yet.'}`,
+        });
+      }
+    } catch (err) {
+      setRelayNotice({ type: 'error', message: err instanceof Error ? err.message : 'Failed to save relay settings' });
+    } finally {
+      setSavingRelay(false);
+    }
+  }
 
   async function saveSmtp(e: React.FormEvent) {
     e.preventDefault();
@@ -198,10 +245,10 @@ export default function EmailNotificationSettingsPage() {
       setSmtp((p) => ({ ...p, pass: '' }));
       setSmtpNotice(
         res.verified
-          ? { type: 'success', message: '✅ SMTP saved and verified — live emails are now active.' }
+          ? { type: 'success', message: '✅ Custom SMTP saved and verified.' }
           : {
               type: 'warning',
-              message: `Saved, but the mail server could not be verified: ${res.verifyError || 'unknown error'}. Check host, port, username and password.`,
+              message: `Saved, but SMTP server verification failed: ${res.verifyError || 'unknown error'}.`,
             },
       );
     } catch (err) {
@@ -254,7 +301,10 @@ export default function EmailNotificationSettingsPage() {
         digestIntervalHours: Number(settings.digestIntervalHours) || 12,
       });
       setSettings(res);
-      setSettingsNotice({ type: 'success', message: '✅ Notification settings saved. Automations will now email these recipients.' });
+      setSettingsNotice({
+        type: 'success',
+        message: '✅ Notification settings saved. Automations will email these recipients.',
+      });
     } catch (err) {
       setSettingsNotice({ type: 'error', message: err instanceof Error ? err.message : 'Failed to save settings' });
     } finally {
@@ -272,7 +322,7 @@ export default function EmailNotificationSettingsPage() {
           ? { type: 'success', message: `📨 Digest sent to ${res.recipients?.join(', ')}` }
           : { type: 'warning', message: res.reason || 'Digest not sent' },
       );
-      void load();
+      void load(false);
     } catch (err) {
       setSettingsNotice({ type: 'error', message: err instanceof Error ? err.message : 'Failed to send digest' });
     } finally {
@@ -280,11 +330,13 @@ export default function EmailNotificationSettingsPage() {
     }
   }
 
+  const relayReady = Boolean(status?.wpRelayProbe?.reachable);
+
   return (
     <div>
       <PageHeader
-        title="Email Notifications & SMTP"
-        subtitle="Connect your mailbox and choose who receives automatic emails for new website leads, payments, and CRM automations."
+        title="Email Notifications & Delivery"
+        subtitle="Use your WordPress built-in mailer (no SMTP password needed) and choose who receives CRM alerts."
         action={
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
             <Link href="/settings">
@@ -317,7 +369,7 @@ export default function EmailNotificationSettingsPage() {
                     🔔 Who Receives Notifications
                   </h3>
                   <p style={{ margin: '4px 0 0', fontSize: 13, color: '#64748b' }}>
-                    These inboxes get an email every time a client submits a form, plus automation alerts.
+                    These inboxes receive an email every time a client submits a form, plus CRM automation updates.
                   </p>
                 </div>
                 <Badge variant={settings.recipients.length > 0 ? 'success' : 'warning'}>
@@ -463,108 +515,95 @@ export default function EmailNotificationSettingsPage() {
             </div>
           </Card>
 
-          {/* ============ CARD 2: SMTP SERVER ============ */}
+          {/* ============ CARD 2: WORDPRESS BUILT-IN MAILER (NO SMTP NEEDED) ============ */}
           <Card>
             <div style={{ padding: 4 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginBottom: 14 }}>
                 <div>
                   <h3 style={{ margin: 0, fontSize: 17, fontWeight: 800, color: '#0f172a' }}>
-                    ✉️ Outgoing Mail Server (SMTP)
+                    🌐 WordPress Built-In Mailer (Zero SMTP)
                   </h3>
                   <p style={{ margin: '4px 0 0', fontSize: 13, color: '#64748b' }}>
-                    Required to deliver real emails. Use your Gmail/Workspace App Password or hosting mailbox.
+                    Just like Jetpack CRM, this sends emails straight through{' '}
+                    <strong>sunseekerstours.com</strong> using WordPress — no Gmail App Password or SMTP setup required.
                   </p>
                 </div>
-                <Badge variant={status?.configured ? 'success' : 'warning'}>
-                  {status?.configured ? 'Connected' : 'Not connected'}
+                <Badge variant={relayReady || status?.smtpConfigured ? 'success' : 'warning'}>
+                  {relayReady
+                    ? 'WP Mailer Ready'
+                    : status?.smtpConfigured
+                      ? 'SMTP Active'
+                      : 'Needs Plugin v1.1'}
                 </Badge>
               </div>
 
-              <NoticeBox notice={smtpNotice} />
+              <NoticeBox notice={relayNotice} />
 
-              <form onSubmit={saveSmtp} style={{ display: 'grid', gap: 12 }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 10 }}>
-                  <div>
-                    <label style={labelStyle}>SMTP Host *</label>
-                    <input
-                      required
-                      style={inputStyle}
-                      placeholder="smtp.gmail.com"
-                      value={smtp.host}
-                      onChange={(e) => setSmtp({ ...smtp, host: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label style={labelStyle}>Port</label>
-                    <select
-                      style={inputStyle}
-                      value={smtp.port}
-                      onChange={(e) => {
-                        const port = Number(e.target.value);
-                        setSmtp({ ...smtp, port, secure: port === 465 });
-                      }}
-                    >
-                      <option value={587}>587 (TLS)</option>
-                      <option value={465}>465 (SSL)</option>
-                      <option value={25}>25</option>
-                      <option value={2525}>2525</option>
-                    </select>
-                  </div>
+              <div
+                style={{
+                  background: relayReady ? '#ecfdf5' : '#fffbeb',
+                  border: `1px solid ${relayReady ? '#6ee7b7' : '#fcd34d'}`,
+                  borderRadius: 10,
+                  padding: '12px 14px',
+                  fontSize: 13,
+                  color: relayReady ? '#065f46' : '#92400e',
+                  marginBottom: 16,
+                  lineHeight: 1.5,
+                }}
+              >
+                {relayReady ? (
+                  <>
+                    ✅ <strong>WordPress Mail Relay v{status?.wpRelayProbe?.version || '1.1.0'} is active</strong> on{' '}
+                    <code>sunseekerstours.com</code>. All CRM notifications will send automatically through WordPress!
+                  </>
+                ) : (
+                  <>
+                    <strong>One-step activation:</strong> Upload the updated{' '}
+                    <code>sunseekers-crm-bridge.zip</code> (v1.1.0) in WordPress →{' '}
+                    <strong>Plugins → Add New → Upload Plugin → Replace current with uploaded</strong>. No passwords needed!
+                    {status?.wpRelayProbe?.error ? (
+                      <div style={{ marginTop: 4, fontSize: 12, opacity: 0.85 }}>
+                        Status: {status.wpRelayProbe.error}
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
+
+              <form onSubmit={saveRelay} style={{ display: 'grid', gap: 12, marginBottom: 18 }}>
+                <div>
+                  <label style={labelStyle}>Delivery Method</label>
+                  <select
+                    style={inputStyle}
+                    value={deliveryMode}
+                    onChange={(e) => setDeliveryMode(e.target.value as 'AUTO' | 'WP_RELAY' | 'SMTP')}
+                  >
+                    <option value="AUTO">Automatic (Use WordPress Mailer unless SMTP is configured)</option>
+                    <option value="WP_RELAY">WordPress Built-In Mailer Only (Recommended — Zero Setup)</option>
+                    <option value="SMTP">Custom SMTP Server Only</option>
+                  </select>
                 </div>
 
                 <div>
-                  <label style={labelStyle}>Username / Mailbox *</label>
+                  <label style={labelStyle}>WordPress Mail Relay Endpoint</label>
                   <input
+                    type="url"
+                    style={inputStyle}
+                    value={wpRelayUrl}
+                    onChange={(e) => setWpRelayUrl(e.target.value)}
                     required
-                    style={inputStyle}
-                    placeholder="info@sunseekerstours.com"
-                    value={smtp.user}
-                    onChange={(e) => setSmtp({ ...smtp, user: e.target.value })}
                   />
                 </div>
 
-                <div>
-                  <label style={labelStyle}>
-                    Password / App Password {status?.configured ? '(leave blank to keep current)' : '*'}
-                  </label>
-                  <input
-                    type="password"
-                    style={inputStyle}
-                    placeholder={status?.configured ? '••••••••••••' : '16-character Gmail App Password'}
-                    value={smtp.pass}
-                    required={!status?.configured}
-                    onChange={(e) => setSmtp({ ...smtp, pass: e.target.value })}
-                    autoComplete="new-password"
-                  />
-                </div>
-
-                <div>
-                  <label style={labelStyle}>Sender Name &amp; Address (From)</label>
-                  <input
-                    style={inputStyle}
-                    value={smtp.from}
-                    onChange={(e) => setSmtp({ ...smtp, from: e.target.value })}
-                  />
-                </div>
-
-                <div>
-                  <label style={labelStyle}>Reply-To (optional)</label>
-                  <input
-                    style={inputStyle}
-                    placeholder="sales@sunseekerstours.com"
-                    value={smtp.replyTo}
-                    onChange={(e) => setSmtp({ ...smtp, replyTo: e.target.value })}
-                  />
-                </div>
-
-                <div>
-                  <Button type="submit" disabled={savingSmtp}>
-                    {savingSmtp ? 'Saving & verifying…' : '🔌 Save & Verify SMTP'}
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <Button type="submit" disabled={savingRelay}>
+                    {savingRelay ? 'Checking WordPress…' : '🔄 Save & Check WordPress Mailer'}
                   </Button>
                 </div>
               </form>
 
-              <div style={{ borderTop: '1px solid #e2e8f0', marginTop: 20, paddingTop: 16 }}>
+              {/* Test Email */}
+              <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: 16, marginBottom: 18 }}>
                 <h4 style={{ margin: '0 0 8px', fontSize: 13.5, fontWeight: 800, color: '#1e293b' }}>
                   Send a test email
                 </h4>
@@ -584,25 +623,98 @@ export default function EmailNotificationSettingsPage() {
                 </form>
               </div>
 
-              <div
+              {/* Optional / Advanced Custom SMTP */}
+              <details
                 style={{
-                  marginTop: 18,
-                  padding: 12,
-                  background: '#f8fafc',
-                  border: '1px solid #e2e8f0',
-                  borderRadius: 8,
-                  fontSize: 12.5,
-                  color: '#475569',
-                  lineHeight: 1.55,
+                  borderTop: '1px solid #e2e8f0',
+                  paddingTop: 14,
                 }}
               >
-                <strong>Gmail / Google Workspace:</strong> host <code>smtp.gmail.com</code>, port 587, your full
-                email as username, and an <strong>App Password</strong> (Google Account → Security → 2-Step
-                Verification → App passwords).
-                <br />
-                <strong>cPanel / hosting webmail:</strong> host <code>mail.sunseekerstours.com</code>, port 465 (SSL),
-                mailbox password.
-              </div>
+                <summary
+                  style={{
+                    cursor: 'pointer',
+                    fontSize: 13.5,
+                    fontWeight: 700,
+                    color: '#475569',
+                    userSelect: 'none',
+                  }}
+                >
+                  ⚙️ Optional: Custom SMTP Server (Gmail / SendGrid — only needed if not using WordPress Mailer)
+                </summary>
+
+                <div style={{ marginTop: 14 }}>
+                  <NoticeBox notice={smtpNotice} />
+                  <form onSubmit={saveSmtp} style={{ display: 'grid', gap: 10 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 10 }}>
+                      <div>
+                        <label style={labelStyle}>SMTP Host</label>
+                        <input
+                          required
+                          style={inputStyle}
+                          placeholder="smtp.gmail.com"
+                          value={smtp.host}
+                          onChange={(e) => setSmtp({ ...smtp, host: e.target.value })}
+                        />
+                      </div>
+                      <div>
+                        <label style={labelStyle}>Port</label>
+                        <select
+                          style={inputStyle}
+                          value={smtp.port}
+                          onChange={(e) => {
+                            const port = Number(e.target.value);
+                            setSmtp({ ...smtp, port, secure: port === 465 });
+                          }}
+                        >
+                          <option value={587}>587 (TLS)</option>
+                          <option value={465}>465 (SSL)</option>
+                          <option value={25}>25</option>
+                          <option value={2525}>2525</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label style={labelStyle}>Username / Mailbox</label>
+                      <input
+                        required
+                        style={inputStyle}
+                        placeholder="info@sunseekerstours.com"
+                        value={smtp.user}
+                        onChange={(e) => setSmtp({ ...smtp, user: e.target.value })}
+                      />
+                    </div>
+
+                    <div>
+                      <label style={labelStyle}>Password / App Password</label>
+                      <input
+                        type="password"
+                        style={inputStyle}
+                        placeholder={status?.smtpConfigured ? '••••••••••••' : 'App Password'}
+                        value={smtp.pass}
+                        required={!status?.smtpConfigured}
+                        onChange={(e) => setSmtp({ ...smtp, pass: e.target.value })}
+                        autoComplete="new-password"
+                      />
+                    </div>
+
+                    <div>
+                      <label style={labelStyle}>Sender (From)</label>
+                      <input
+                        style={inputStyle}
+                        value={smtp.from}
+                        onChange={(e) => setSmtp({ ...smtp, from: e.target.value })}
+                      />
+                    </div>
+
+                    <div>
+                      <Button type="submit" variant="secondary" disabled={savingSmtp}>
+                        {savingSmtp ? 'Saving…' : 'Save Custom SMTP'}
+                      </Button>
+                    </div>
+                  </form>
+                </div>
+              </details>
             </div>
           </Card>
         </div>

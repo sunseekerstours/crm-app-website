@@ -1,10 +1,11 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermissions } from '@app/common/decorators/permissions.decorator';
 import { Permission } from '@app/common/permissions';
 import { MailService } from './mail.service';
 import { SendTestEmailDto } from './dto/send-test-email.dto';
 import {
+  SaveMailRelayConfigDto,
   SaveNotificationSettingsDto,
   SaveSmtpConfigDto,
 } from './dto/mail-settings.dto';
@@ -17,9 +18,16 @@ export class MailController {
 
   @Get('status')
   @RequirePermissions(Permission.SETTINGS_VIEW)
-  @ApiOperation({ summary: 'Check external SMTP connection and configuration status' })
-  getStatus() {
-    return this.mailService.getStatus();
+  @ApiOperation({ summary: 'Check WordPress Mail Relay & SMTP configuration status' })
+  getStatus(@Query('probe') probe?: string) {
+    return this.mailService.getStatus(probe === '1' || probe === 'true');
+  }
+
+  @Post('relay-config')
+  @RequirePermissions(Permission.SETTINGS_UPDATE)
+  @ApiOperation({ summary: 'Save email delivery mode and WordPress Mail Relay settings' })
+  saveRelayConfig(@Body() dto: SaveMailRelayConfigDto) {
+    return this.mailService.saveRelayConfig(dto);
   }
 
   @Post('smtp-config')
@@ -69,9 +77,10 @@ export class MailController {
     return {
       success: true,
       simulated: Boolean(result.simulated),
+      transport: result.transport || 'unknown',
       message: result.simulated
-        ? `Simulated only — configure and save your SMTP Server above to send real emails to ${dto.to}.`
-        : `Test email successfully delivered to ${dto.to}!`,
+        ? `Simulated only — activate the WordPress Mail Relay plugin on sunseekerstours.com or configure SMTP above.`
+        : `Test email successfully delivered to ${dto.to} via ${result.transport === 'wp_mail' ? 'WordPress Built-In Mailer' : 'SMTP'}!`,
       result,
     };
   }

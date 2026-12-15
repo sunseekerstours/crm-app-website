@@ -2,8 +2,8 @@
 /**
  * Plugin Name: Sunseekers CRM Direct Bridge
  * Plugin URI:  https://sunseekerstours.com
- * Description: Directly connects WordPress forms & WP Travel Engine tour enquiries/bookings on sunseekerstours.com to Sunseekers CRM in real time — no Jetpack CRM Pro subscription required.
- * Version:     1.0.0
+ * Description: Directly connects WordPress forms & WP Travel Engine tour enquiries/bookings on sunseekerstours.com to Sunseekers CRM in real time — and relays CRM notification emails via WordPress wp_mail() with zero SMTP configuration.
+ * Version:     1.1.0
  * Author:      Sunseekers Tours Engineering
  * License:     GPL-2.0+
  */
@@ -30,6 +30,9 @@ class Sunseekers_CRM_Bridge {
         add_action('admin_menu', array($this, 'register_admin_menu'));
         add_action('admin_init', array($this, 'register_settings'));
         add_action('admin_post_sst_crm_send_test', array($this, 'handle_test_submission'));
+
+        // Authenticated REST API Mail Relay (lets Sunseekers CRM send emails via WordPress wp_mail())
+        add_action('rest_api_init', array($this, 'register_rest_routes'));
 
         if (!$this->is_enabled()) {
             return;
@@ -469,6 +472,98 @@ class Sunseekers_CRM_Bridge {
         $clean['tags'] = array('WP_FRONTEND_CAPTURE');
         $this->send_to_crm($clean, false);
         wp_send_json_success();
+    }
+
+    /**
+     * Authenticated WordPress REST Mail Relay (reuses the exact same wp_mail() engine Jetpack CRM uses)
+     */
+    public function register_rest_routes() {
+        register_rest_route('sunseekers-crm/v1', '/mail-status', array(
+            'methods'             => 'GET',
+            'callback'            => array($this, 'rest_mail_status'),
+            'permission_callback' => array($this, 'verify_rest_secret'),
+        ));
+
+        register_rest_route('sunseekers-crm/v1', '/send-mail', array(
+            'methods'             => 'POST',
+            'callback'            => array($this, 'rest_send_mail'),
+            'permission_callback' => array($this, 'verify_rest_secret'),
+        ));
+    }
+
+    public function verify_rest_secret($request) {
+        $expected = $this->get_secret();
+        if (empty($expected)) {
+            return new WP_Error('sst_no_secret', 'Webhook secret not configured on WordPress.', array('status' => 403));
+        }
+        $provided = $request->get_header('x-sunseekers-webhook-secret');
+        if (empty($provided)) {
+            $provided = $request->get_header('x-jetpack-webhook-secret');
+        }
+        if (empty($provided) || !hash_equals($expected, (string) $provided)) {
+            return new WP_Error('sst_forbidden', 'Invalid webhook secret.', array('status' => 403));
+        }
+        return true;
+    }
+
+    public function rest_mail_status() {
+        return rest_ensure_response(array(
+            'ok'      => true,
+            'version' => '1.1.0',
+            'site'    => home_url(),
+            'mailer'  => 'wp_mail',
+        ));
+    }
+
+    public function rest_send_mail($request) {
+        $params   = $request->get_json_params();
+        if (!is_array($params)) {
+            $params = $request->get_params();
+        }
+
+        $raw_to = isset($params['to']) ? $params['to'] : '';
+        $to_list = is_array($raw_to) ? $raw_to : explode(',', (string) $raw_to);
+        $recipients = array();
+        foreach ($to_list as $addr) {
+            $clean = sanitize_email(trim((string) $addr));
+            if ($clean && is_email($clean)) {
+                $recipients[] = $clean;
+            }
+        }
+
+        if (empty($recipients)) {
+            return new WP_Error('sst_invalid_to', 'No valid recipient email addresses provided.', array('status' => 400));
+        }
+
+        $subject = isset($params['subject']) ? sanitize_text_field((string) $params['subject']) : 'Sunseekers CRM Notification';
+        $html    = isset($params['html']) ? (string) $params['html'] : '';
+        $text    = isset($params['text']) ? (string) $params['text'] : '';
+        $body    = $html !== '' ? $html : nl2br(esc_html($text));
+
+        $headers = array('Content-Type: text/html; charset=UTF-8');
+        if (!empty($params['replyTo'])) {
+            $reply = sanitize_email((string) $params['replyTo']);
+            if ($reply && is_email($reply)) {
+                $headers[] = 'Reply-To: ' . $reply;
+            }
+        }
+
+        $sent = wp_mail($recipients, $subject, $body, $headers);
+        $this->append_log(array(
+            'form_name' => 'WP Mail Relay (' . $subject . ')',
+            'email'     => implode(', ', $recipients),
+            'phone'     => '',
+        ), $sent ? 200 : 500, $sent ? 'Sent via wp_mail()' : 'wp_mail() returned false');
+
+        if (!$sent) {
+            return new WP_Error('sst_wp_mail_failed', 'WordPress wp_mail() failed to hand off message to server.', array('status' => 500));
+        }
+
+        return rest_ensure_response(array(
+            'success'    => true,
+            'transport'  => 'wp_mail',
+            'recipients' => $recipients,
+        ));
     }
 
     /**
