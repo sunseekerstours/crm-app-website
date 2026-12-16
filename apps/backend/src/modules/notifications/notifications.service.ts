@@ -189,20 +189,27 @@ export class NotificationsService {
     return sent;
   }
 
-  /** True when a reminder for the same entity/type to the user already exists. */
+  /** True when a reminder for the same entity/type to the user was already sent within 7 days. */
   async hasOpenReminder(
     userId: string,
     type: NotificationType,
     entity: { type: string; id: string },
   ): Promise<boolean> {
-    const latest = await this.prisma.notification.findFirst({
-      where: { userId, type },
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const recent = await this.prisma.notification.findMany({
+      where: {
+        userId,
+        type,
+        createdAt: { gte: sevenDaysAgo },
+      },
       orderBy: { createdAt: 'desc' },
-      take: 1,
+      take: 50,
+      select: { data: true },
     });
-    if (!latest?.data) return false;
-    const data = latest.data as { entityType?: string; entityId?: string };
-    return data.entityType === entity.type && data.entityId === entity.id;
+    return recent.some((row) => {
+      const data = row.data as { entityType?: string; entityId?: string } | null;
+      return data?.entityType === entity.type && data?.entityId === entity.id;
+    });
   }
 
   async listForUser(userId: string, params: NotificationListParams) {
