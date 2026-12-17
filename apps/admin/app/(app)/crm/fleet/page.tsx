@@ -123,6 +123,20 @@ function calculateDays(startIso: string, endIso: string): number {
   return Math.max(1, Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1);
 }
 
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatBookingDates(startIso: string, endIso: string): string {
+  const s = parseLocalDate(startIso);
+  const e = parseLocalDate(endIso);
+  const sMon = SHORT_MONTHS[s.getMonth()];
+  const eMon = SHORT_MONTHS[e.getMonth()];
+  if (s.getTime() === e.getTime()) return `${sMon} ${s.getDate()}`;
+  if (s.getFullYear() === e.getFullYear() && s.getMonth() === e.getMonth()) {
+    return `${sMon} ${s.getDate()} - ${e.getDate()}`;
+  }
+  return `${sMon} ${s.getDate()} - ${eMon} ${e.getDate()}`;
+}
+
 const thStyle: React.CSSProperties = {
   padding: '8px 10px',
   fontWeight: 700,
@@ -166,8 +180,26 @@ export default function FleetPage() {
 
   const [summary, setSummary] = useState<FleetSummary | null>(null);
 
-  // Search/Filter in scheduler
+  // Search/Filter & Sheet View / Highlighting in scheduler
   const [searchFilter, setSearchFilter] = useState('');
+  const [schedulerMode, setSchedulerMode] = useState<'sheet' | 'vehicle'>('sheet');
+  const [highlightedRows, setHighlightedRows] = useState<string[]>([]);
+  const [highlightedCols, setHighlightedCols] = useState<number[]>([]);
+  const [hoverRowId, setHoverRowId] = useState<string | null>(null);
+  const [hoverDay, setHoverDay] = useState<number | null>(null);
+
+  function toggleHighlightRow(id: string) {
+    setHighlightedRows(prev => (prev.includes(id) ? prev.filter(r => r !== id) : [...prev, id]));
+  }
+
+  function toggleHighlightCol(day: number) {
+    setHighlightedCols(prev => (prev.includes(day) ? prev.filter(d => d !== day) : [...prev, day]));
+  }
+
+  function clearHighlights() {
+    setHighlightedRows([]);
+    setHighlightedCols([]);
+  }
 
   // ── Booking Modal state ────────────────────────────────────
   const [showBookingModal, setShowBookingModal] = useState(false);
@@ -870,6 +902,28 @@ export default function FleetPage() {
     }
   }
 
+  // Filtered bookings for Sheet View (chronological by startDate, then company)
+  const displayedBookings = useMemo(() => {
+    const term = searchFilter.trim().toLowerCase();
+    return bookings
+      .filter(b => {
+        if (!term) return true;
+        return (
+          b.company.toLowerCase().includes(term) ||
+          (b.destination?.toLowerCase() || '').includes(term) ||
+          (b.vehicle?.name?.toLowerCase() || '').includes(term) ||
+          (b.vehicle?.registrationNo?.toLowerCase() || '').includes(term) ||
+          (b.driverName?.toLowerCase() || '').includes(term) ||
+          (b.notes?.toLowerCase() || '').includes(term)
+        );
+      })
+      .sort((a, b) => {
+        const diff = parseLocalDate(a.startDate).getTime() - parseLocalDate(b.startDate).getTime();
+        if (diff !== 0) return diff;
+        return a.company.localeCompare(b.company);
+      });
+  }, [bookings, searchFilter]);
+
   // Filtered vehicles for scheduler
   const displayedVehicles = vehicles.filter(v => {
     if (!searchFilter.trim()) return true;
@@ -1161,13 +1215,65 @@ export default function FleetPage() {
               </button>
             </div>
 
-            {/* Quick search input */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {/* Quick search input + View Toggle + Highlight Controls */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'inline-flex', background: '#0f172a', borderRadius: 6, padding: 2, border: '1px solid rgba(255,255,255,0.1)' }}>
+                <button
+                  type="button"
+                  onClick={() => setSchedulerMode('sheet')}
+                  style={{
+                    background: schedulerMode === 'sheet' ? '#2563eb' : 'transparent',
+                    color: schedulerMode === 'sheet' ? '#fff' : '#94a3b8',
+                    border: 'none',
+                    borderRadius: 4,
+                    padding: '5px 10px',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  📋 Sheet View
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSchedulerMode('vehicle')}
+                  style={{
+                    background: schedulerMode === 'vehicle' ? '#2563eb' : 'transparent',
+                    color: schedulerMode === 'vehicle' ? '#fff' : '#94a3b8',
+                    border: 'none',
+                    borderRadius: 4,
+                    padding: '5px 10px',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  🚌 By Vehicle
+                </button>
+              </div>
+              {(highlightedRows.length > 0 || highlightedCols.length > 0) && (
+                <button
+                  type="button"
+                  onClick={clearHighlights}
+                  style={{
+                    background: 'rgba(234, 179, 8, 0.16)',
+                    border: '1px solid rgba(234, 179, 8, 0.45)',
+                    color: '#fde047',
+                    padding: '5px 10px',
+                    borderRadius: 6,
+                    cursor: 'pointer',
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  ✕ Clear Highlights ({highlightedRows.length + highlightedCols.length})
+                </button>
+              )}
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <span style={{ position: 'absolute', left: 10, fontSize: 13, color: '#94a3b8' }}>🔍</span>
                 <input
                   type="text"
-                  placeholder="Filter bus, company, destination..."
+                  placeholder="Filter company, destination, bus, driver..."
                   value={searchFilter}
                   onChange={e => setSearchFilter(e.target.value)}
                   style={{
@@ -1178,29 +1284,10 @@ export default function FleetPage() {
                     color: '#fff',
                     fontSize: 13,
                     outline: 'none',
-                    width: 260
+                    width: 240
                   }}
                 />
               </div>
-              <button
-                type="button"
-                onClick={() => {}}
-                style={{
-                  background: '#2563eb',
-                  border: 'none',
-                  color: '#fff',
-                  padding: '7px 14px',
-                  borderRadius: 6,
-                  cursor: 'pointer',
-                  fontSize: 13,
-                  fontWeight: 600,
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6
-                }}
-              >
-                <span>🔍</span> Search
-              </button>
               {searchFilter && (
                 <button
                   onClick={() => setSearchFilter('')}
@@ -1217,6 +1304,313 @@ export default function FleetPage() {
             <div style={{ textAlign: 'center', padding: 40 }}><Spinner /></div>
           ) : vError || bError ? (
             <ErrorState message={vError || bError || 'Error loading schedule'} />
+          ) : schedulerMode === 'sheet' ? (
+            displayedBookings.length === 0 ? (
+              <div style={{
+                background: '#1e293b',
+                padding: 40,
+                borderRadius: 8,
+                textAlign: 'center',
+                border: '1px solid rgba(255,255,255,0.06)'
+              }}>
+                <p style={{ color: '#94a3b8', fontSize: 15, marginBottom: 14 }}>
+                  No fleet bookings scheduled for {MONTH_NAMES[month]} {year}{searchFilter ? ' matching your filter' : ''}.
+                </p>
+                <Button onClick={() => openNewBooking()}>+ New Bus Booking</Button>
+              </div>
+            ) : (
+              <div
+                onMouseLeave={() => { setHoverRowId(null); setHoverDay(null); }}
+                style={{
+                  background: '#0f172a',
+                  borderRadius: 8,
+                  border: '1px solid rgba(255,255,255,0.1)',
+                  overflowX: 'auto',
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.3)'
+                }}
+              >
+                <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 1680 }}>
+                  <thead>
+                    <tr style={{ background: '#1e293b' }}>
+                      <th style={{ ...thStyle, width: 42, minWidth: 42, textAlign: 'center', position: 'sticky', left: 0, zIndex: 12, background: '#1e293b', borderRight: '1px solid rgba(255,255,255,0.08)' }} title="Click any SR. number to highlight/unhighlight its row">
+                        SR.
+                      </th>
+                      <th style={{ ...thStyle, width: 170, minWidth: 170, position: 'sticky', left: 42, zIndex: 12, background: '#1e293b', borderRight: '1px solid rgba(255,255,255,0.12)', boxShadow: '2px 0 6px rgba(0,0,0,0.25)' }}>
+                        Company
+                      </th>
+                      <th style={{ ...thStyle, width: 108, minWidth: 108, borderRight: '1px solid rgba(255,255,255,0.08)' }}>
+                        Dates
+                      </th>
+                      <th style={{ ...thStyle, width: 140, minWidth: 140, borderRight: '1px solid rgba(255,255,255,0.08)' }}>
+                        Destinations
+                      </th>
+                      <th style={{ ...thStyle, width: 115, minWidth: 115, borderRight: '1px solid rgba(255,255,255,0.08)' }}>
+                        Vehicle
+                      </th>
+                      <th style={{ ...thStyle, width: 115, minWidth: 115, borderRight: '1px solid rgba(255,255,255,0.08)' }}>
+                        Driver
+                      </th>
+                      <th style={{ ...thStyle, width: 72, minWidth: 72, borderRight: '2px solid rgba(255,255,255,0.16)' }}>
+                        Depart
+                      </th>
+                      {dayNums.map(d => {
+                        const dateObj = new Date(year, month, d);
+                        const dayOfWeek = dateObj.getDay();
+                        const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
+                        const isCurrentDay = today.getFullYear() === year && today.getMonth() === month && today.getDate() === d;
+                        const isColPinned = highlightedCols.includes(d);
+                        const isColHovered = hoverDay === d;
+                        return (
+                          <th
+                            key={d}
+                            onClick={() => toggleHighlightCol(d)}
+                            onMouseEnter={() => setHoverDay(d)}
+                            title={`Click to ${isColPinned ? 'unhighlight' : 'highlight'} day ${d} column`}
+                            style={{
+                              ...thStyle,
+                              textAlign: 'center',
+                              minWidth: 32,
+                              maxWidth: 38,
+                              padding: '6px 2px',
+                              cursor: 'pointer',
+                              userSelect: 'none',
+                              background: isColPinned
+                                ? '#0284c7'
+                                : isCurrentDay
+                                  ? '#0369a1'
+                                  : isColHovered
+                                    ? '#293548'
+                                    : isWeekend
+                                      ? '#162032'
+                                      : '#1e293b',
+                              color: isColPinned || isCurrentDay ? '#fff' : isWeekend ? '#cbd5e1' : '#94a3b8',
+                              borderLeft: isColPinned ? '1px solid #38bdf8' : '1px solid rgba(255,255,255,0.06)',
+                              borderRight: isColPinned ? '1px solid #38bdf8' : undefined,
+                            }}
+                          >
+                            <div style={{ fontSize: 9, opacity: 0.75 }}>{WEEKDAY_NAMES[dayOfWeek]}</div>
+                            <div style={{ fontSize: 12, fontWeight: isColPinned || isCurrentDay ? 800 : 600 }}>{d}</div>
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {displayedBookings.map((b, idx) => {
+                      const sDate = parseLocalDate(b.startDate);
+                      const eDate = parseLocalDate(b.endDate);
+                      const isRowPinned = highlightedRows.includes(b.id);
+                      const isRowHovered = hoverRowId === b.id;
+                      const rowBg = isRowPinned
+                        ? 'rgba(250, 204, 21, 0.18)'
+                        : isRowHovered
+                          ? 'rgba(255, 255, 255, 0.05)'
+                          : idx % 2 === 0
+                            ? 'rgba(30, 41, 59, 0.38)'
+                            : 'rgba(15, 23, 42, 0.65)';
+                      const stickyBg = isRowPinned
+                        ? '#3b3314'
+                        : isRowHovered
+                          ? '#1e293b'
+                          : idx % 2 === 0
+                            ? '#182234'
+                            : '#111927';
+                      const barColor = b.color || '#2563eb';
+                      const vehicleLabel = b.vehicle?.name || b.vehicle?.registrationNo || '—';
+
+                      return (
+                        <tr
+                          key={b.id}
+                          onMouseEnter={() => setHoverRowId(b.id)}
+                          style={{
+                            background: rowBg,
+                            borderBottom: '1px solid rgba(255,255,255,0.06)',
+                          }}
+                        >
+                          <td
+                            onClick={() => toggleHighlightRow(b.id)}
+                            title={`Click to ${isRowPinned ? 'unhighlight' : 'highlight'} row #${idx + 1}`}
+                            style={{
+                              ...tdStyle,
+                              padding: '7px 4px',
+                              textAlign: 'center',
+                              fontWeight: 700,
+                              fontSize: 12,
+                              color: isRowPinned ? '#fde047' : '#94a3b8',
+                              position: 'sticky',
+                              left: 0,
+                              zIndex: 6,
+                              background: stickyBg,
+                              cursor: 'pointer',
+                              userSelect: 'none',
+                              borderLeft: isRowPinned ? '3px solid #eab308' : '3px solid transparent',
+                              borderRight: '1px solid rgba(255,255,255,0.08)',
+                            }}
+                          >
+                            {idx + 1}
+                          </td>
+                          <td
+                            onClick={() => toggleHighlightRow(b.id)}
+                            onDoubleClick={() => openEditBooking(b)}
+                            title={`${b.company} — Click to highlight row, double-click to edit`}
+                            style={{
+                              ...tdStyle,
+                              padding: '7px 10px',
+                              fontWeight: 700,
+                              color: isRowPinned ? '#fef08a' : '#f8fafc',
+                              maxWidth: 170,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              position: 'sticky',
+                              left: 42,
+                              zIndex: 6,
+                              background: stickyBg,
+                              cursor: 'pointer',
+                              borderRight: '1px solid rgba(255,255,255,0.12)',
+                              boxShadow: '2px 0 6px rgba(0,0,0,0.2)',
+                            }}
+                          >
+                            {b.company}
+                          </td>
+                          <td
+                            onClick={() => toggleHighlightRow(b.id)}
+                            style={{
+                              ...tdStyle,
+                              padding: '7px 10px',
+                              fontSize: 12,
+                              color: isRowPinned ? '#fef9c3' : '#cbd5e1',
+                              borderRight: '1px solid rgba(255,255,255,0.06)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {formatBookingDates(b.startDate, b.endDate)}
+                          </td>
+                          <td
+                            onClick={() => toggleHighlightRow(b.id)}
+                            title={b.destination || ''}
+                            style={{
+                              ...tdStyle,
+                              padding: '7px 10px',
+                              fontSize: 12,
+                              maxWidth: 140,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              color: isRowPinned ? '#fef9c3' : '#cbd5e1',
+                              borderRight: '1px solid rgba(255,255,255,0.06)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {b.destination || '—'}
+                          </td>
+                          <td
+                            onClick={() => toggleHighlightRow(b.id)}
+                            style={{
+                              ...tdStyle,
+                              padding: '7px 10px',
+                              fontSize: 12,
+                              fontWeight: 600,
+                              color: isRowPinned ? '#fef08a' : '#e2e8f0',
+                              borderRight: '1px solid rgba(255,255,255,0.06)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {vehicleLabel}
+                          </td>
+                          <td
+                            onClick={() => toggleHighlightRow(b.id)}
+                            style={{
+                              ...tdStyle,
+                              padding: '7px 10px',
+                              fontSize: 12,
+                              color: isRowPinned ? '#fef9c3' : '#38bdf8',
+                              borderRight: '1px solid rgba(255,255,255,0.06)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {b.driverName || '—'}
+                          </td>
+                          <td
+                            onClick={() => toggleHighlightRow(b.id)}
+                            style={{
+                              ...tdStyle,
+                              padding: '7px 8px',
+                              fontSize: 12,
+                              color: isRowPinned ? '#fef9c3' : '#94a3b8',
+                              borderRight: '2px solid rgba(255,255,255,0.16)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {b.departTime || ''}
+                          </td>
+                          {dayNums.map(d => {
+                            const cellDate = new Date(year, month, d);
+                            const isBookedDay = cellDate >= sDate && cellDate <= eDate;
+                            const isStart = sDate.getFullYear() === year && sDate.getMonth() === month && sDate.getDate() === d;
+                            const isEnd = eDate.getFullYear() === year && eDate.getMonth() === month && eDate.getDate() === d;
+                            const dateObj = new Date(year, month, d);
+                            const dayOfWeek = dateObj.getDay();
+                            const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
+                            const isCurrentDay = today.getFullYear() === year && today.getMonth() === month && today.getDate() === d;
+                            const isColPinned = highlightedCols.includes(d);
+                            const isColHovered = hoverDay === d;
+
+                            let cellBg = 'transparent';
+                            if (isRowPinned && isColPinned) cellBg = 'rgba(250, 204, 21, 0.32)';
+                            else if (isRowPinned) cellBg = 'rgba(250, 204, 21, 0.14)';
+                            else if (isColPinned) cellBg = 'rgba(56, 189, 248, 0.18)';
+                            else if (isCurrentDay) cellBg = 'rgba(3, 105, 161, 0.15)';
+                            else if (isColHovered) cellBg = 'rgba(255, 255, 255, 0.05)';
+                            else if (isWeekend) cellBg = 'rgba(255, 255, 255, 0.02)';
+
+                            return (
+                              <td
+                                key={d}
+                                onMouseEnter={() => setHoverDay(d)}
+                                onClick={() => {
+                                  if (isBookedDay) {
+                                    openEditBooking(b);
+                                  } else {
+                                    openNewBooking(b.vehicleId, d);
+                                  }
+                                }}
+                                title={
+                                  isBookedDay
+                                    ? `${b.company}${b.destination ? ` → ${b.destination}` : ''}\n${formatBookingDates(b.startDate, b.endDate)} • ${vehicleLabel}${b.driverName ? ` • ${b.driverName}` : ''}\nClick to view / edit`
+                                    : `Click to book ${vehicleLabel} on ${SHORT_MONTHS[month]} ${d}`
+                                }
+                                style={{
+                                  padding: 0,
+                                  minWidth: 32,
+                                  maxWidth: 38,
+                                  height: 36,
+                                  borderLeft: isColPinned ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid rgba(255,255,255,0.06)',
+                                  borderRight: isColPinned ? '1px solid rgba(56, 189, 248, 0.45)' : undefined,
+                                  background: cellBg,
+                                  cursor: isBookedDay ? 'pointer' : 'cell',
+                                  verticalAlign: 'middle',
+                                }}
+                              >
+                                {isBookedDay && (
+                                  <div
+                                    style={{
+                                      background: barColor,
+                                      height: 24,
+                                      width: '100%',
+                                      borderRadius: `${isStart ? 4 : 0}px ${isEnd ? 4 : 0}px ${isEnd ? 4 : 0}px ${isStart ? 4 : 0}px`,
+                                      boxShadow: isRowPinned ? '0 0 0 1px rgba(250,204,21,0.85)' : 'inset 0 1px 0 rgba(255,255,255,0.22)',
+                                    }}
+                                  />
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
           ) : displayedVehicles.length === 0 ? (
             <div style={{
               background: '#1e293b',
@@ -1229,13 +1623,16 @@ export default function FleetPage() {
               <Button onClick={() => setShowVehicleModal(true)}>+ Add First Vehicle</Button>
             </div>
           ) : (
-            <div style={{
-              background: '#0f172a',
-              borderRadius: 8,
-              border: '1px solid rgba(255,255,255,0.08)',
-              overflowX: 'auto',
-              boxShadow: '0 4px 12px rgba(0,0,0,0.3)'
-            }}>
+            <div
+              onMouseLeave={() => { setHoverRowId(null); setHoverDay(null); }}
+              style={{
+                background: '#0f172a',
+                borderRadius: 8,
+                border: '1px solid rgba(255,255,255,0.08)',
+                overflowX: 'auto',
+                boxShadow: '0 4px 12px rgba(0,0,0,0.3)'
+              }}
+            >
               <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 1100 }}>
                 <thead>
                   <tr style={{ background: '#1e293b' }}>
@@ -1247,22 +1644,29 @@ export default function FleetPage() {
                       const dayOfWeek = dateObj.getDay();
                       const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
                       const isCurrentDay = today.getFullYear() === year && today.getMonth() === month && today.getDate() === d;
+                      const isColPinned = highlightedCols.includes(d);
+                      const isColHovered = hoverDay === d;
                       return (
                         <th
                           key={d}
+                          onClick={() => toggleHighlightCol(d)}
+                          onMouseEnter={() => setHoverDay(d)}
+                          title={`Click to ${isColPinned ? 'unhighlight' : 'highlight'} day ${d} column`}
                           style={{
                             ...thStyle,
                             textAlign: 'center',
                             minWidth: 34,
                             maxWidth: 42,
                             padding: '6px 2px',
-                            background: isCurrentDay ? '#0369a1' : isWeekend ? '#162032' : '#1e293b',
-                            color: isCurrentDay ? '#fff' : isWeekend ? '#cbd5e1' : '#94a3b8',
-                            borderLeft: '1px solid rgba(255,255,255,0.05)'
+                            cursor: 'pointer',
+                            userSelect: 'none',
+                            background: isColPinned ? '#0284c7' : isCurrentDay ? '#0369a1' : isColHovered ? '#293548' : isWeekend ? '#162032' : '#1e293b',
+                            color: isColPinned || isCurrentDay ? '#fff' : isWeekend ? '#cbd5e1' : '#94a3b8',
+                            borderLeft: isColPinned ? '1px solid #38bdf8' : '1px solid rgba(255,255,255,0.05)'
                           }}
                         >
                           <div style={{ fontSize: 9, opacity: 0.8 }}>{WEEKDAY_NAMES[dayOfWeek]}</div>
-                          <div style={{ fontSize: 12, fontWeight: isCurrentDay ? 800 : 600 }}>{d}</div>
+                          <div style={{ fontSize: 12, fontWeight: isColPinned || isCurrentDay ? 800 : 600 }}>{d}</div>
                         </th>
                       );
                     })}
@@ -1270,24 +1674,39 @@ export default function FleetPage() {
                 </thead>
                 <tbody>
                   {displayedVehicles.map((v, vIdx) => {
+                    const isRowPinned = highlightedRows.includes(v.id);
+                    const isRowHovered = hoverRowId === v.id;
                     return (
                       <tr
                         key={v.id}
+                        onMouseEnter={() => setHoverRowId(v.id)}
                         style={{
-                          background: vIdx % 2 === 0 ? 'rgba(30, 41, 59, 0.4)' : 'rgba(15, 23, 42, 0.6)',
+                          background: isRowPinned
+                            ? 'rgba(250, 204, 21, 0.16)'
+                            : isRowHovered
+                              ? 'rgba(255, 255, 255, 0.04)'
+                              : vIdx % 2 === 0
+                                ? 'rgba(30, 41, 59, 0.4)'
+                                : 'rgba(15, 23, 42, 0.6)',
                           borderBottom: '1px solid rgba(255,255,255,0.04)'
                         }}
                       >
                         {/* Vehicle Row Header (Sticky Left) */}
-                        <td style={{
-                          ...tdStyle,
-                          position: 'sticky',
-                          left: 0,
-                          background: vIdx % 2 === 0 ? '#182234' : '#111927',
-                          zIndex: 5,
-                          borderRight: '1px solid rgba(255,255,255,0.08)',
-                          boxShadow: '2px 0 6px rgba(0,0,0,0.2)'
-                        }}>
+                        <td
+                          onClick={() => toggleHighlightRow(v.id)}
+                          title="Click to highlight/unhighlight vehicle row"
+                          style={{
+                            ...tdStyle,
+                            position: 'sticky',
+                            left: 0,
+                            background: isRowPinned ? '#3b3314' : isRowHovered ? '#1e293b' : vIdx % 2 === 0 ? '#182234' : '#111927',
+                            zIndex: 5,
+                            cursor: 'pointer',
+                            borderLeft: isRowPinned ? '3px solid #eab308' : '3px solid transparent',
+                            borderRight: '1px solid rgba(255,255,255,0.08)',
+                            boxShadow: '2px 0 6px rgba(0,0,0,0.2)'
+                          }}
+                        >
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                             <div style={{ fontWeight: 700, color: '#f8fafc', fontSize: 13 }}>{v.name}</div>
                             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -1323,10 +1742,13 @@ export default function FleetPage() {
                           const dayOfWeek = dateObj.getDay();
                           const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
                           const isCurrentDay = today.getFullYear() === year && today.getMonth() === month && today.getDate() === d;
+                          const isColPinned = highlightedCols.includes(d);
+                          const isColHovered = hoverDay === d;
 
                           return (
                             <td
                               key={d}
+                              onMouseEnter={() => setHoverDay(d)}
                               onClick={() => {
                                 if (dayBookings.length === 0) {
                                   openNewBooking(v.id, d);
@@ -1337,12 +1759,20 @@ export default function FleetPage() {
                                 minWidth: 34,
                                 maxWidth: 42,
                                 height: 50,
-                                borderLeft: '1px solid rgba(255,255,255,0.04)',
-                                background: isCurrentDay
-                                  ? 'rgba(3, 105, 161, 0.15)'
-                                  : isWeekend
-                                    ? 'rgba(255,255,255,0.02)'
-                                    : 'transparent',
+                                borderLeft: isColPinned ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid rgba(255,255,255,0.04)',
+                                background: isRowPinned && isColPinned
+                                  ? 'rgba(250, 204, 21, 0.30)'
+                                  : isRowPinned
+                                    ? 'rgba(250, 204, 21, 0.12)'
+                                    : isColPinned
+                                      ? 'rgba(56, 189, 248, 0.16)'
+                                      : isCurrentDay
+                                        ? 'rgba(3, 105, 161, 0.15)'
+                                        : isColHovered
+                                          ? 'rgba(255,255,255,0.05)'
+                                          : isWeekend
+                                            ? 'rgba(255,255,255,0.02)'
+                                            : 'transparent',
                                 position: 'relative',
                                 cursor: dayBookings.length === 0 ? 'cell' : 'default',
                                 verticalAlign: 'middle',
