@@ -2,8 +2,8 @@
 /**
  * Plugin Name: Sunseekers CRM Direct Bridge
  * Plugin URI:  https://sunseekerstours.com
- * Description: Directly connects WordPress forms & WP Travel Engine tour enquiries/bookings on sunseekerstours.com to Sunseekers CRM in real time — and relays CRM notification emails via WordPress wp_mail() with zero SMTP configuration.
- * Version:     1.2.0
+ * Description: Directly connects WordPress forms & WP Travel Engine tour enquiries/bookings on sunseekerstours.com to Sunseekers CRM in real time, relays CRM notification emails via WordPress wp_mail(), and can seamlessly serve the live Next.js Sunseekers website (replacing WP Travel Engine & front-end theme) with automatic updates.
+ * Version:     2.0.0
  * Author:      Sunseekers Tours Engineering
  * License:     GPL-2.0+
  */
@@ -22,8 +22,13 @@ class Sunseekers_CRM_Bridge {
     const OPTION_ENABLED     = 'sst_crm_bridge_enabled';
     const OPTION_JS_FALLBACK = 'sst_crm_js_fallback_enabled';
     const OPTION_LOGS        = 'sst_crm_recent_logs';
+    const OPTION_SITE_MODE   = 'sst_crm_site_proxy_mode';
+    const OPTION_SITE_ORIGIN = 'sst_crm_site_proxy_origin';
+    const OPTION_SITE_PATHS  = 'sst_crm_site_proxy_paths';
 
-    const DEFAULT_ENDPOINT   = 'https://sunseekers-api-69-62-106-189.sslip.io/api/v1/jetpack-crm/webhook';
+    const DEFAULT_ENDPOINT    = 'https://sunseekers-api-69-62-106-189.sslip.io/api/v1/jetpack-crm/webhook';
+    const DEFAULT_SITE_ORIGIN = 'https://sunseekers-site-69-62-106-189.sslip.io';
+    const DEFAULT_SITE_PATHS  = '/calendar-2027, /campaign';
 
     public function __construct() {
         // Admin UI
@@ -33,6 +38,10 @@ class Sunseekers_CRM_Bridge {
 
         // Authenticated REST API Mail Relay (lets Sunseekers CRM send emails via WordPress wp_mail())
         add_action('rest_api_init', array($this, 'register_rest_routes'));
+
+        // Optional Next.js Website Reverse-Proxy Bridge (replaces WP Travel Engine & front-end when enabled)
+        add_action('init', array($this, 'maybe_proxy_nextjs_assets'), 0);
+        add_action('template_redirect', array($this, 'maybe_proxy_public_page'), 0);
 
         if (!$this->is_enabled()) {
             return;
@@ -97,6 +106,32 @@ class Sunseekers_CRM_Bridge {
 
     public function is_js_fallback_enabled() {
         return get_option(self::OPTION_JS_FALLBACK, '1') === '1';
+    }
+
+    public function get_site_mode() {
+        $mode = get_option(self::OPTION_SITE_MODE, 'off');
+        return in_array($mode, array('off', 'selective', 'full'), true) ? $mode : 'off';
+    }
+
+    public function get_site_origin() {
+        $origin = trim((string) get_option(self::OPTION_SITE_ORIGIN, ''));
+        if ($origin !== '') {
+            return untrailingslashit($origin);
+        }
+        return self::DEFAULT_SITE_ORIGIN;
+    }
+
+    public function get_site_paths() {
+        $raw = (string) get_option(self::OPTION_SITE_PATHS, self::DEFAULT_SITE_PATHS);
+        $parts = array_filter(array_map('trim', explode(',', $raw)));
+        $normalized = array();
+        foreach ($parts as $p) {
+            if ($p === '') {
+                continue;
+            }
+            $normalized[] = '/' . ltrim($p, '/');
+        }
+        return $normalized;
     }
 
     /**
@@ -661,6 +696,13 @@ class Sunseekers_CRM_Bridge {
         register_setting('sst_crm_bridge_group', self::OPTION_ENDPOINT, array('sanitize_callback' => 'esc_url_raw'));
         register_setting('sst_crm_bridge_group', self::OPTION_SECRET, array('sanitize_callback' => 'sanitize_text_field'));
         register_setting('sst_crm_bridge_group', self::OPTION_JS_FALLBACK);
+        register_setting('sst_crm_bridge_group', self::OPTION_SITE_MODE, array('sanitize_callback' => array($this, 'sanitize_site_mode')));
+        register_setting('sst_crm_bridge_group', self::OPTION_SITE_ORIGIN, array('sanitize_callback' => 'esc_url_raw'));
+        register_setting('sst_crm_bridge_group', self::OPTION_SITE_PATHS, array('sanitize_callback' => 'sanitize_text_field'));
+    }
+
+    public function sanitize_site_mode($val) {
+        return in_array($val, array('off', 'selective', 'full'), true) ? $val : 'off';
     }
 
     public function handle_test_submission() {
@@ -689,11 +731,14 @@ class Sunseekers_CRM_Bridge {
         if (!current_user_can('manage_options')) {
             return;
         }
-        $endpoint = $this->get_endpoint();
-        $secret   = $this->get_secret();
-        $enabled  = $this->is_enabled();
-        $js_fb    = $this->is_js_fallback_enabled();
-        $logs     = get_option(self::OPTION_LOGS, array());
+        $endpoint    = $this->get_endpoint();
+        $secret      = $this->get_secret();
+        $enabled     = $this->is_enabled();
+        $js_fb       = $this->is_js_fallback_enabled();
+        $site_mode   = $this->get_site_mode();
+        $site_origin = $this->get_site_origin();
+        $site_paths  = (string) get_option(self::OPTION_SITE_PATHS, self::DEFAULT_SITE_PATHS);
+        $logs        = get_option(self::OPTION_LOGS, array());
         ?>
         <div class="wrap">
             <h1>Sunseekers CRM Direct Bridge</h1>
@@ -742,6 +787,41 @@ class Sunseekers_CRM_Bridge {
                         </td>
                     </tr>
                 </table>
+
+                <hr style="margin:22px 0;" />
+                <h2 style="margin-top:0;">Website Takeover &amp; WP Travel Engine Replacement (v2.0)</h2>
+                <p class="description" style="margin-bottom:12px;">
+                    Serve your live Sunseekers Next.js website directly on <strong>sunseekerstours.com</strong> without DNS changes. Whenever you deploy updates to your VPS, this site updates automatically.
+                    <code>/wp-admin</code>, WordPress email (<code>wp_mail</code>), and your company email remain untouched.
+                    Emergency fallback: append <code>?sst_wp_bypass=1</code> to any URL to view the original WordPress page.
+                </p>
+                <table class="form-table" role="presentation">
+                    <tr>
+                        <th scope="row">Website Proxy Mode</th>
+                        <td>
+                            <select name="<?php echo esc_attr(self::OPTION_SITE_MODE); ?>">
+                                <option value="off" <?php selected($site_mode, 'off'); ?>>Off (WordPress renders all pages — CRM Bridge only)</option>
+                                <option value="selective" <?php selected($site_mode, 'selective'); ?>>Selective Pages Only (e.g. /calendar-2027, /campaign)</option>
+                                <option value="full" <?php selected($site_mode, 'full'); ?>>Full Website Override (Replace WP Travel Engine &amp; Front-End)</option>
+                            </select>
+                            <p class="description">Recommended rollout: test <strong>Selective Pages Only</strong> first, then switch to <strong>Full Website Override</strong> when ready to deactivate WP Travel Engine.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Next.js Site Origin</th>
+                        <td>
+                            <input type="url" class="large-text" name="<?php echo esc_attr(self::OPTION_SITE_ORIGIN); ?>" value="<?php echo esc_attr($site_origin); ?>" />
+                            <p class="description">Live upstream URL of your Sunseekers Next.js site (default: <code><?php echo esc_html(self::DEFAULT_SITE_ORIGIN); ?></code>).</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Selective Paths</th>
+                        <td>
+                            <input type="text" class="large-text" name="<?php echo esc_attr(self::OPTION_SITE_PATHS); ?>" value="<?php echo esc_attr($site_paths); ?>" />
+                            <p class="description">Comma-separated path prefixes to proxy in <em>Selective Pages Only</em> mode (e.g. <code>/calendar-2027, /campaign</code>).</p>
+                        </td>
+                    </tr>
+                </table>
                 <?php submit_button('Save Settings'); ?>
             </form>
 
@@ -782,6 +862,155 @@ class Sunseekers_CRM_Bridge {
             </table>
         </div>
         <?php
+    }
+
+    /**
+     * Reverse-Proxy Next.js static assets (/_next/*, /calendar-2027/*.jpg, etc.)
+     */
+    public function maybe_proxy_nextjs_assets() {
+        $mode = $this->get_site_mode();
+        if ($mode === 'off') {
+            return;
+        }
+        $req_uri = isset($_SERVER['REQUEST_URI']) ? (string) wp_unslash($_SERVER['REQUEST_URI']) : '/';
+        $path    = (string) parse_url($req_uri, PHP_URL_PATH);
+
+        $is_asset = (
+            strpos($path, '/_next/') === 0 ||
+            strpos($path, '/calendar-2027/') === 0 && preg_match('/\.(jpg|jpeg|png|webp|svg|css|js)$/i', $path)
+        );
+        if (!$is_asset) {
+            return;
+        }
+
+        $this->proxy_upstream_request($req_uri, false);
+    }
+
+    /**
+     * Reverse-Proxy public pages when Selective or Full Website Override is active
+     */
+    public function maybe_proxy_public_page() {
+        $mode = $this->get_site_mode();
+        if ($mode === 'off') {
+            return;
+        }
+        if (is_admin() || (defined('DOING_AJAX') && DOING_AJAX) || (defined('DOING_CRON') && DOING_CRON) || (defined('REST_REQUEST') && REST_REQUEST)) {
+            return;
+        }
+        if (isset($_GET['sst_wp_bypass']) && $_GET['sst_wp_bypass'] === '1') {
+            return;
+        }
+
+        $req_uri = isset($_SERVER['REQUEST_URI']) ? (string) wp_unslash($_SERVER['REQUEST_URI']) : '/';
+        $path    = (string) parse_url($req_uri, PHP_URL_PATH);
+        if ($path === '') {
+            $path = '/';
+        }
+
+        // Never intercept WordPress core / admin / login / REST / feed / sitemap endpoints
+        $wp_reserved = array('/wp-admin', '/wp-login.php', '/wp-json', '/wp-content', '/wp-includes', '/xmlrpc.php', '/wp-cron.php');
+        foreach ($wp_reserved as $prefix) {
+            if (stripos($path, $prefix) === 0) {
+                return;
+            }
+        }
+
+        if ($mode === 'selective') {
+            $matched = false;
+            foreach ($this->get_site_paths() as $prefix) {
+                if ($path === $prefix || strpos($path, rtrim($prefix, '/') . '/') === 0) {
+                    $matched = true;
+                    break;
+                }
+            }
+            if (!$matched) {
+                return;
+            }
+        }
+
+        $this->proxy_upstream_request($req_uri, true);
+    }
+
+    /**
+     * Fetch upstream Next.js response and stream it cleanly to the browser
+     */
+    private function proxy_upstream_request($req_uri, $rewrite_html = true) {
+        $origin      = $this->get_site_origin();
+        $target_url  = $origin . $req_uri;
+        $method      = isset($_SERVER['REQUEST_METHOD']) ? strtoupper((string) $_SERVER['REQUEST_METHOD']) : 'GET';
+        $public_host = isset($_SERVER['HTTP_HOST']) ? (string) wp_unslash($_SERVER['HTTP_HOST']) : 'sunseekerstours.com';
+
+        $args = array(
+            'method'      => $method,
+            'timeout'     => 25,
+            'redirection' => 0,
+            'headers'     => array(
+                'X-Forwarded-Host'  => $public_host,
+                'X-Forwarded-Proto' => is_ssl() ? 'https' : 'http',
+                'User-Agent'        => isset($_SERVER['HTTP_USER_AGENT']) ? (string) wp_unslash($_SERVER['HTTP_USER_AGENT']) : 'Sunseekers-WP-Bridge/2.0',
+            ),
+        );
+
+        if ($method === 'POST') {
+            $raw_body = file_get_contents('php://input');
+            if ($raw_body !== false && $raw_body !== '') {
+                $args['body'] = $raw_body;
+            }
+            if (!empty($_SERVER['CONTENT_TYPE'])) {
+                $args['headers']['Content-Type'] = (string) wp_unslash($_SERVER['CONTENT_TYPE']);
+            }
+        }
+
+        $res = wp_remote_request($target_url, $args);
+        if (is_wp_error($res)) {
+            return; // Fall back to WordPress on upstream error so site never goes down
+        }
+
+        $status = (int) wp_remote_retrieve_response_code($res);
+        if ($status >= 300 && $status < 400) {
+            $location = wp_remote_retrieve_header($res, 'location');
+            if (!empty($location)) {
+                $location = str_replace($origin, untrailingslashit(home_url()), $location);
+                wp_redirect($location, $status);
+                exit;
+            }
+        }
+
+        if ($status >= 500) {
+            return; // Fall back to WordPress on upstream 5xx
+        }
+
+        status_header($status);
+        $content_type  = (string) wp_remote_retrieve_header($res, 'content-type');
+        $cache_control = (string) wp_remote_retrieve_header($res, 'cache-control');
+        if ($content_type !== '') {
+            header('Content-Type: ' . $content_type);
+        }
+        if ($cache_control !== '') {
+            header('Cache-Control: ' . $cache_control);
+        }
+        header('X-Sunseekers-Proxy: bridge-v2');
+
+        $body = wp_remote_retrieve_body($res);
+        if ($rewrite_html && stripos($content_type, 'text/html') !== false) {
+            $home = untrailingslashit(home_url());
+            $body = str_replace($origin, $home, $body);
+
+            $canonical_url = esc_url($home . (string) parse_url($req_uri, PHP_URL_PATH));
+            if (preg_match('/<link[^>]+rel=["\']canonical["\']/i', $body)) {
+                $body = preg_replace(
+                    '/<link[^>]+rel=["\']canonical["\'][^>]*>/i',
+                    '<link rel="canonical" href="' . $canonical_url . '" />',
+                    $body,
+                    1
+                );
+            } else {
+                $body = str_ireplace('</head>', '<link rel="canonical" href="' . $canonical_url . "\" />\n</head>", $body);
+            }
+        }
+
+        echo $body;
+        exit;
     }
 }
 
