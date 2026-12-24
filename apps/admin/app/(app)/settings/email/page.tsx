@@ -161,7 +161,7 @@ export default function EmailNotificationSettingsPage() {
     notifyOnPayment: true,
     notifyOnAutomations: true,
     digestEnabled: true,
-    digestIntervalHours: 12,
+    digestIntervalHours: 24,
     lastDigestSentAt: null,
   });
   const [newRecipient, setNewRecipient] = useState('');
@@ -299,7 +299,7 @@ export default function EmailNotificationSettingsPage() {
         notifyOnPayment: next.notifyOnPayment,
         notifyOnAutomations: next.notifyOnAutomations,
         digestEnabled: next.digestEnabled,
-        digestIntervalHours: Number(next.digestIntervalHours) || 12,
+        digestIntervalHours: Number(next.digestIntervalHours) || 24,
       });
       setSettings(saved);
       setSettingsNotice({ type: 'success', message: successMessage });

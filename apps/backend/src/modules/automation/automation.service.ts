@@ -195,17 +195,20 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
         });
     }
     if (emailAlerts.length > 0) {
-      await this.mail
-        .sendAutomationEventEmail({
-          category: 'AUTOMATION',
-          subject: `${emailAlerts.length} Overdue Invoice Alert(s)`,
-          heading: 'Overdue Invoices Require Attention',
-          intro: 'The following invoices have passed their due date:',
-          items: emailAlerts,
-          actionText: 'Review Invoices in CRM →',
-          actionPath: '/invoices',
-        })
-        .catch(() => {});
+      const mailCfg = await this.mail.getNotificationSettings().catch(() => null);
+      if (!mailCfg?.digestEnabled) {
+        await this.mail
+          .sendAutomationEventEmail({
+            category: 'AUTOMATION',
+            subject: `${emailAlerts.length} Overdue Invoice Alert(s)`,
+            heading: 'Overdue Invoices Require Attention',
+            intro: 'The following invoices have passed their due date:',
+            items: emailAlerts,
+            actionText: 'Review Invoices in CRM →',
+            actionPath: '/invoices',
+          })
+          .catch(() => {});
+      }
     }
     return count;
   }
@@ -293,22 +296,25 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       }
     }
     if (staleItems.length > 0) {
-      const assignedUsers = await this.prisma.user.findMany({
-        where: { id: { in: this.uniqueIds(agentUserIds) } },
-        select: { email: true },
-      });
-      await this.mail
-        .sendAutomationEventEmail({
-          category: 'AUTOMATION',
-          subject: `${staleItems.length} Lead(s) Need Follow-Up`,
-          heading: 'Automated Lead Follow-Up Reminder',
-          intro: `The following active leads have not been contacted in ${staleLeadDays}+ days:`,
-          items: staleItems.slice(0, 15),
-          actionText: 'Follow Up in Staff CRM →',
-          actionPath: '/leads',
-          extraStaffEmails: assignedUsers.map((u) => u.email),
-        })
-        .catch(() => {});
+      const mailCfg = await this.mail.getNotificationSettings().catch(() => null);
+      if (!mailCfg?.digestEnabled) {
+        const assignedUsers = await this.prisma.user.findMany({
+          where: { id: { in: this.uniqueIds(agentUserIds) } },
+          select: { email: true },
+        });
+        await this.mail
+          .sendAutomationEventEmail({
+            category: 'AUTOMATION',
+            subject: `${staleItems.length} Lead(s) Need Follow-Up`,
+            heading: 'Automated Lead Follow-Up Reminder',
+            intro: `The following active leads have not been contacted in ${staleLeadDays}+ days:`,
+            items: staleItems.slice(0, 15),
+            actionText: 'Follow Up in Staff CRM →',
+            actionPath: '/leads',
+            extraStaffEmails: assignedUsers.map((u) => u.email),
+          })
+          .catch(() => {});
+      }
     }
     return count;
   }

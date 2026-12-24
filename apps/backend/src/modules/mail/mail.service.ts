@@ -383,8 +383,8 @@ export class MailService implements OnModuleInit {
       notifyOnAutomations: db.email_notify_on_automations !== 'false',
       digestEnabled: db.email_digest_enabled !== 'false',
       digestIntervalHours: db.email_digest_interval_hours
-        ? Math.max(1, parseInt(db.email_digest_interval_hours, 10) || 12)
-        : 12,
+        ? Math.max(1, parseInt(db.email_digest_interval_hours, 10) || 24)
+        : 24,
       lastDigestSentAt: db.email_digest_last_sent_at || null,
     };
   }
@@ -630,37 +630,57 @@ export class MailService implements OnModuleInit {
       return { sent: false, reason: 'No notification recipient emails configured yet' };
     }
 
-    const lookbackHours = cfg.digestIntervalHours || 12;
+    const lookbackHours = cfg.digestIntervalHours || 24;
     const since = new Date(now.getTime() - lookbackHours * 3600000);
     const next7Days = new Date(now.getTime() + 7 * 24 * 3600000);
+    const inactiveCutoff = new Date(now.getTime() - 48 * 3600000);
 
-    const [recentLeads, uncontactedCount, overdueTasksCount, overdueInvoicesCount, upcomingFleetCount] =
-      await Promise.all([
-        this.prisma.lead.findMany({
-          where: { createdAt: { gte: since } },
-          orderBy: { createdAt: 'desc' },
-          take: 10,
-          include: { assignedUser: { select: { firstName: true, lastName: true } } },
-        }),
-        this.prisma.lead.count({ where: { stage: LeadStage.NEW } }),
-        this.prisma.task.count({
-          where: { status: TaskStatus.PENDING, dueDate: { lt: now } },
-        }),
-        this.prisma.invoice.count({
-          where: {
-            OR: [
-              { status: InvoiceStatus.OVERDUE },
-              {
-                status: { in: [InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID] },
-                dueDate: { lt: now },
-              },
-            ],
-          },
-        }),
-        this.prisma.fleetBooking.count({
-          where: { startDate: { gte: now, lte: next7Days } },
-        }),
-      ]);
+    const [
+      recentLeads,
+      uncontactedCount,
+      inactiveLeads,
+      overdueTasksCount,
+      overdueInvoicesCount,
+      pendingQuotesCount,
+      upcomingFleetCount,
+    ] = await Promise.all([
+      this.prisma.lead.findMany({
+        where: { createdAt: { gte: since } },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+        include: { assignedUser: { select: { firstName: true, lastName: true } } },
+      }),
+      this.prisma.lead.count({ where: { stage: LeadStage.NEW } }),
+      this.prisma.lead.findMany({
+        where: {
+          stage: { in: [LeadStage.NEW, LeadStage.CONTACTED] },
+          updatedAt: { lt: inactiveCutoff },
+        },
+        orderBy: { updatedAt: 'asc' },
+        take: 10,
+        include: { assignedUser: { select: { firstName: true, lastName: true } } },
+      }),
+      this.prisma.task.count({
+        where: { status: TaskStatus.PENDING, dueDate: { lt: now } },
+      }),
+      this.prisma.invoice.count({
+        where: {
+          OR: [
+            { status: InvoiceStatus.OVERDUE },
+            {
+              status: { in: [InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID] },
+              dueDate: { lt: now },
+            },
+          ],
+        },
+      }),
+      this.prisma.quote.count({
+        where: { status: 'SENT' },
+      }),
+      this.prisma.fleetBooking.count({
+        where: { startDate: { gte: now, lte: next7Days } },
+      }),
+    ]);
 
     const recentLeadsHtml =
       recentLeads.length > 0
@@ -681,9 +701,28 @@ export class MailService implements OnModuleInit {
            </ul>`
         : `<p style="font-size: 13.5px; color: #64748b; margin-top: 16px;">No new web/form inquiries arrived in the last ${lookbackHours} hours.</p>`;
 
+    const inactiveLeadsHtml =
+      inactiveLeads.length > 0
+        ? `<h3 style="font-size: 15px; color: #b45309; margin: 22px 0 10px;">⚠️ Inactive Leads Needing Follow-Up (&gt;48h)</h3>
+           <ul style="list-style: none; padding: 12px 16px; margin: 0; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px;">
+             ${inactiveLeads
+               .map((l) => {
+                 const nm = `${l.firstName || ''} ${l.lastName || ''}`.trim() || l.email || 'Lead';
+                 const rep = l.assignedUser
+                   ? `${l.assignedUser.firstName || ''} ${l.assignedUser.lastName || ''}`.trim()
+                   : 'Unassigned';
+                 return `<li style="padding: 7px 0; border-bottom: 1px solid #fde68a; font-size: 13.5px; color: #78350f;">
+                   <strong>${this.escapeHtml(nm)}</strong> • ${this.escapeHtml(l.interestedTour || l.destination || l.campaign || 'Trip inquiry')}
+                   <span style="color: #92400e;">(Rep: ${this.escapeHtml(rep)})</span>
+                 </li>`;
+               })
+               .join('')}
+           </ul>`
+        : '';
+
     const contentHtml = `
       <p style="font-size: 15px; color: #334155; line-height: 1.6; margin-bottom: 18px;">
-        Here is your automated <strong>Sunseekers CRM</strong> activity &amp; follow-up summary:
+        Here is your daily <strong>Sunseekers CRM</strong> activity &amp; follow-up summary:
       </p>
       <table style="width: 100%; border-collapse: collapse; font-size: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
         <tr>
@@ -695,6 +734,10 @@ export class MailService implements OnModuleInit {
           <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #ea580c; text-align: right;">${uncontactedCount}</td>
         </tr>
         <tr>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #475569;">⚠️ Inactive Leads (&gt;48h without update)</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #b45309; text-align: right;">${inactiveLeads.length}</td>
+        </tr>
+        <tr>
           <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #475569;">⏰ Overdue Follow-Up Tasks</td>
           <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #dc2626; text-align: right;">${overdueTasksCount}</td>
         </tr>
@@ -703,11 +746,16 @@ export class MailService implements OnModuleInit {
           <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #0f172a; text-align: right;">${overdueInvoicesCount}</td>
         </tr>
         <tr>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #475569;">📄 Pending Quotes Sent</td>
+          <td style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-weight: 800; color: #0f172a; text-align: right;">${pendingQuotesCount}</td>
+        </tr>
+        <tr>
           <td style="padding: 12px 16px; color: #475569;">🚌 Fleet Departures (Next 7 Days)</td>
           <td style="padding: 12px 16px; font-weight: 800; color: #0f172a; text-align: right;">${upcomingFleetCount}</td>
         </tr>
       </table>
       ${recentLeadsHtml}
+      ${inactiveLeadsHtml}
     `;
 
     const html = this.buildBaseTemplate({

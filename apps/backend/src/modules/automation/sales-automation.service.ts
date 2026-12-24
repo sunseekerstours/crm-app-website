@@ -626,15 +626,22 @@ export class SalesAutomationService {
           : '⚠️ Unassigned';
         const leadName = `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || 'Lead';
 
-        await this.telegram.sendInactivityEscalation({
-          type: 'LEAD',
-          title: `${leadName} (${lead.interestedTour || 'Trip inquiry'})`,
-          assignedStaff: repName,
-          hoursInactive: escalateHours,
-          url: `${this.telegram.getBaseUrl()}/leads`,
-        });
-
         if (lead.assignedUserId) {
+          const alreadyAlerted = await this.notifications.hasOpenReminder(
+            lead.assignedUserId,
+            NotificationType.SYSTEM,
+            { type: 'LEAD', id: lead.id },
+          );
+          if (alreadyAlerted) continue;
+
+          await this.telegram.sendInactivityEscalation({
+            type: 'LEAD',
+            title: `${leadName} (${lead.interestedTour || 'Trip inquiry'})`,
+            assignedStaff: repName,
+            hoursInactive: escalateHours,
+            url: `${this.telegram.getBaseUrl()}/leads`,
+          });
+
           await this.notifications
             .dispatch({
               userId: lead.assignedUserId,
@@ -642,9 +649,35 @@ export class SalesAutomationService {
               title: '⚠️ Inactivity SLA Alert',
               message: `Lead ${leadName} has had no activity for over ${escalateHours} hours. Please update the status.`,
               entity: { type: 'LEAD', id: lead.id },
+              inAppOnly: true,
             })
             .catch(() => {});
         } else {
+          const admins = await this.prisma.user.findMany({
+            where: {
+              status: 'ACTIVE',
+              roles: { some: { role: { name: { in: ['SUPER_ADMIN', 'ADMIN', 'MANAGER'] } } } },
+            },
+            select: { id: true },
+            take: 1,
+          });
+          if (admins[0]?.id) {
+            const alreadyAlerted = await this.notifications.hasOpenReminder(
+              admins[0].id,
+              NotificationType.SYSTEM,
+              { type: 'LEAD', id: lead.id },
+            );
+            if (alreadyAlerted) continue;
+          }
+
+          await this.telegram.sendInactivityEscalation({
+            type: 'LEAD',
+            title: `${leadName} (${lead.interestedTour || 'Trip inquiry'})`,
+            assignedStaff: repName,
+            hoursInactive: escalateHours,
+            url: `${this.telegram.getBaseUrl()}/leads`,
+          });
+
           await this.notifications
             .broadcast({
               type: NotificationType.SYSTEM,
@@ -652,6 +685,7 @@ export class SalesAutomationService {
               message: `Lead ${leadName} has been pending for over ${escalateHours} hours without staff assignment.`,
               roles: ['SUPER_ADMIN', 'ADMIN', 'MANAGER'],
               entity: { type: 'LEAD', id: lead.id },
+              inAppOnly: true,
             })
             .catch(() => {});
         }
@@ -679,12 +713,20 @@ export class SalesAutomationService {
           : 'Client';
 
         if (quote.createdById) {
+          const alreadyAlerted = await this.notifications.hasOpenReminder(
+            quote.createdById,
+            NotificationType.SYSTEM,
+            { type: 'QUOTE', id: quote.id },
+          );
+          if (alreadyAlerted) continue;
+
           await this.notifications.dispatch({
             userId: quote.createdById,
             type: NotificationType.SYSTEM,
             title: `Quote Follow-Up: ${quote.quoteNumber}`,
             message: `Quote for ${client} (${quote.totalPrice} ${quote.currency}) was sent ${quoteFollowUpDays} days ago. Time to check in!`,
             entity: { type: 'QUOTE', id: quote.id },
+            inAppOnly: true,
           });
         }
         quoteCount++;
